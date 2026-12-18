@@ -3,24 +3,17 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import AquaMeasure
 
-// Tout ce qui concerne la journée de travail tient sur une seule page : le
-// registre à gauche, le bilan et son unique export à droite.
+// Lot S : Données est l'écran d'export. Le registre éditable vit dans Mesure,
+// le bilan dans Sessions ; ici, quatre cartes et un bouton, dans une colonne
+// de largeur plafonnée (pas de grand vide à 2560 px).
 Item {
     id: root
 
-    SplitView {
-        anchors.fill: parent
-        orientation: Qt.Horizontal
-
-        DataRegistryTab {
-            SplitView.fillWidth: true
-            SplitView.minimumWidth: 560
-        }
-
-        DataExportTab {
-            SplitView.preferredWidth: Math.min(430, root.width * 0.38)
-            SplitView.minimumWidth: 350
-            SplitView.maximumWidth: 500
-        }
+    DataExportTab {
+        objectName: "dataExportTab"
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        anchors.horizontalCenter: parent.horizontalCenter
+        width: Math.min(root.width, Theme.sz(960))
     }
 }

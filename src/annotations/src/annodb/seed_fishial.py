@@ -317,22 +317,35 @@ def sync_supplemental_species(session: Session) -> int:
     return added
 
 
-def ensure_fishial_taxonomy(session: Session, labels_path: Path | None = None) -> int:
-    """Synchronise le référentiel Madagascar puis les espèces Fishial."""
+def ensure_fishial_taxonomy(
+    session: Session,
+    labels_path: Path | None = None,
+    should_stop=None,
+) -> int:
+    """Synchronise le référentiel Madagascar puis les espèces Fishial.
+
+    `should_stop` : appelé entre deux espèces ; vrai, la synchronisation
+    s'arrête là (fermeture de l'application, base déplacée). Ce qui est déjà
+    ajouté reste, le reste se fera à la prochaine entrée dans Mesure : sur une
+    base neuve, plusieurs milliers d'espèces, des dizaines de secondes.
+    """
     from .seed_madagascar import sync_madagascar_taxonomy
 
+    stop = should_stop if callable(should_stop) else (lambda: False)
     added = sync_madagascar_taxonomy(session)
     added += sync_supplemental_species(session)
 
     path = labels_path or _labels_path()
     labels = load_fishial_labels(path) if path else {}
-    if not labels:
+    if not labels or stop():
         return added
 
     ensure_misc_family(session)
     _ensure_extra_families(session)
 
     for _key, sci_name in labels.items():
+        if stop():
+            break
         if len(sci_name.split()) < 2:
             continue
         if _find_species_ci(session, sci_name):

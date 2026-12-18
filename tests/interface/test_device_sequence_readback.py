@@ -1,10 +1,11 @@
 """Relecture de la séquence : un refus de la carte doit être signalé."""
 import sys
 import unittest
+from pathlib import Path
 
 from PySide6.QtCore import QCoreApplication
 
-sys.path.insert(0, ".")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src" / "interface"))
 from src.controllers.device_controller import DeviceController  # noqa: E402
 
 

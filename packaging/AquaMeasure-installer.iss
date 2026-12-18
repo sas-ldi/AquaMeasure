@@ -1,5 +1,5 @@
 #define MyAppName "AquaMeasure"
-#define MyAppVersion "2026.09.24"
+#define MyAppVersion "2026.12.18"
 #define MyAppPublisher "AquaMeasure"
 #define MyAppExeName "AquaMeasure.exe"
 #ifndef MyAppSource

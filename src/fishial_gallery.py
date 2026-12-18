@@ -59,9 +59,9 @@ def _canonical_dimension(session) -> int | None:
 
 
 def _minimum_reference_count() -> int:
-    from src.annodb.app_settings import get_setting
+    from src.annodb.app_settings import DEFAULT_FISHIAL_MIN_REFS, get_setting
 
-    return max(1, int(get_setting("fishial_min_refs", 5)))
+    return max(1, int(get_setting("fishial_min_refs", DEFAULT_FISHIAL_MIN_REFS)))
 
 
 def active_reference_vectors(session) -> list[tuple[Any, np.ndarray]]:
@@ -196,10 +196,20 @@ def classify_with_gallery(
     tax_id, score = _cosine_best(vec, centroids)
     if tax_id and score >= threshold:
         name = names.get(tax_id, tax_id)
+        # Les deux espèces suivantes de la bibliothèque : la fiche les offre
+        # en un clic quand la première n'est pas la bonne.
+        q = vec.astype(np.float32) / max(float(np.linalg.norm(vec)), 1e-8)
+        ranked = sorted(
+            ((float(np.dot(q, c)), tid) for tid, c in centroids.items()), reverse=True,
+        )[:3]
         return {
             "species_name": name,
             "species_conf": round(score, 3),
-            "species_top3": [{"species_name": name, "species_conf": round(score, 3)}],
+            "species_top3": [
+                {"species_name": names.get(tid, tid), "species_conf": round(s, 3),
+                 "taxon_node_id": tid}
+                for s, tid in ranked
+            ],
             "gallery_match": True,
             "taxon_node_id": tax_id,
         }
@@ -364,6 +374,7 @@ def _materialize_annotation_crop(
 def _persist_materialized_crop(ann, crop) -> Path:
     """Conserve localement un crop historique reconstruit depuis son média."""
     import cv2
+    from src.annodb.rename_retry import replace_with_retry
     from src.annodb.storage_config import media_dir
 
     ok, encoded = cv2.imencode(".jpg", crop, [cv2.IMWRITE_JPEG_QUALITY, 94])
@@ -377,7 +388,9 @@ def _persist_materialized_crop(ann, crop) -> Path:
     tmp = root / f".{ann.id}.{uuid.uuid4().hex}.tmp"
     try:
         tmp.write_bytes(encoded.tobytes())
-        tmp.replace(dest)
+        # Sous Windows, l'autre ajout (ou un antivirus) peut tenir `dest` un
+        # instant : le remplacement est réessayé au lieu d'échouer.
+        replace_with_retry(tmp, dest)
     finally:
         tmp.unlink(missing_ok=True)
     ann.crop_path = str(dest)
@@ -917,6 +930,202 @@ def promote_all_new_references(*, progress=None) -> dict[str, Any]:
             f"{item['species']} : {item['message']}" for item in report["errors"]
         )
     return report
+
+
+# ── Apprentissage à l'enregistrement (lot H3) ─────────────────────────────
+# La personne enregistre un poisson dont elle a validé l'espèce : son image
+# rejoint la bibliothèque locale sans autre geste, pour toute session (aucun
+# filtre de projet : le nom « madagascar_measure » ne sert ici à rien). Le
+# seuil `fishial_min_refs` reste le garde-fou : une espèce n'est proposée par
+# la bibliothèque qu'à partir de ce nombre d'images validées.
+
+
+def refresh_centroids_for(taxon_ids) -> dict[str, np.ndarray]:
+    """Recalcule les centroïdes des seules espèces touchées.
+
+    Le cache des autres espèces est gardé tel quel ; sans cache chargé, on
+    reconstruit tout (premier appel de la session).
+    """
+    global _centroids_cache, _taxon_names_cache, _centroids_cache_min_refs
+    wanted = {str(t) for t in (taxon_ids or []) if t}
+    min_refs = _minimum_reference_count()
+    if _centroids_cache is None or _centroids_cache_min_refs != min_refs or not wanted:
+        return rebuild_centroids()
+    from sqlalchemy import select
+    from src.annodb.connection import session_scope
+    from src.annodb.identification import is_authoritative_identification
+    from src.annodb.models import SpatialAnnotation, TaxonNode, TaxonReferenceEmbedding
+
+    _ensure_db()
+    with session_scope() as session:
+        dimension = _canonical_dimension(session)
+        for taxon_id in wanted:
+            vectors = []
+            for row in session.scalars(
+                select(TaxonReferenceEmbedding).where(
+                    TaxonReferenceEmbedding.taxon_node_id == taxon_id)
+            ):
+                if row.spatial_annotation_id:
+                    ann = session.get(SpatialAnnotation, row.spatial_annotation_id)
+                    if (ann is None or not is_authoritative_identification(ann)
+                            or ann.taxon_node_id != row.taxon_node_id):
+                        continue
+                elif row.source not in ("validated", "manual", "cvat"):
+                    continue
+                vec = _embedding_vector(row.embedding)
+                if vec is not None and (dimension is None or vec.size == dimension):
+                    vectors.append(vec)
+            if len(vectors) < min_refs:
+                _centroids_cache.pop(taxon_id, None)
+                continue
+            centroid = np.stack(vectors, axis=0).mean(axis=0)
+            norm = np.linalg.norm(centroid)
+            if norm > 1e-8:
+                centroid = centroid / norm
+            _centroids_cache[taxon_id] = centroid.astype(np.float32)
+            node = session.get(TaxonNode, taxon_id)
+            if node is not None and _taxon_names_cache is not None:
+                _taxon_names_cache[taxon_id] = node.scientific_name
+    return _centroids_cache
+
+
+def learn_from_observation(
+    annotation_id: str,
+    *,
+    capture_session_id: str | None = None,
+    embedder: Any = None,
+) -> dict[str, Any]:
+    """Ajoute l'image d'un poisson validé à la bibliothèque du poste.
+
+    Conditions : identification relue au rang espèce (une famille ou un genre
+    ne sont pas une référence d'espèce). Une référence antérieure du même
+    poisson (autre espèce avant correction) est remplacée. Retour :
+    `{"ok", "reason", "taxon_id", "taxon_name", "reference_id"}`.
+    """
+    from sqlalchemy import delete
+    from src.annodb.connection import session_scope
+    from src.annodb.embeddings import normalize_embedding
+    from src.annodb.fishial_learning import record
+    from src.annodb.identification import is_authoritative_identification
+    from src.annodb.models import (
+        MediaAsset,
+        SpatialAnnotation,
+        TaxonNode,
+        TaxonReferenceEmbedding,
+    )
+    from src.annodb.sessions import find_session_for_media
+
+    _ensure_db()
+    with session_scope() as session, tempfile.TemporaryDirectory(
+        prefix="fishial_learn_"
+    ) as tmp_dir:
+        ann = session.get(SpatialAnnotation, str(annotation_id or ""))
+        if ann is None:
+            return {"ok": False, "reason": "poisson_introuvable"}
+        if not is_authoritative_identification(ann):
+            return {"ok": False, "reason": "espece_non_validee"}
+        node = session.get(TaxonNode, ann.taxon_node_id)
+        if node is None or node.rank != "species":
+            return {"ok": False, "reason": "rang_espece_requis"}
+        media = session.get(MediaAsset, ann.media_id)
+        if media is None:
+            return {"ok": False, "reason": "media_absent"}
+        crop, reason, export_frame = _materialize_annotation_crop(
+            session, ann, media, Path(tmp_dir),
+        )
+        if crop is None:
+            return {"ok": False, "reason": reason or "crop_invalide"}
+        if not Path(str(getattr(ann, "crop_path", "") or "")).is_file():
+            _persist_materialized_crop(ann, crop)
+        embed = embedder or _resolve_embedder()
+        vec = normalize_embedding(embed(crop), expected_dimension=_canonical_dimension(session))
+        if vec is None:
+            return {"ok": False, "reason": "embedding_invalide"}
+        session.execute(delete(TaxonReferenceEmbedding).where(
+            TaxonReferenceEmbedding.spatial_annotation_id == ann.id))
+        session.flush()
+        reference_id = str(uuid.uuid4())
+        session.add(TaxonReferenceEmbedding(
+            id=reference_id,
+            taxon_node_id=node.id,
+            spatial_annotation_id=ann.id,
+            media_id=ann.media_id,
+            frame_index=export_frame.frame_index if export_frame is not None else int(ann.frame_index or 0),
+            embedding=vec.tobytes(),
+            source="validated",
+        ))
+        session.flush()
+        if not capture_session_id:
+            capture = find_session_for_media(session, ann.media_id)
+            capture_session_id = capture.id if capture is not None else None
+        record(session, reference_id=reference_id, annotation_id=ann.id,
+               taxon_id=node.id, capture_session_id=capture_session_id,
+               media_id=ann.media_id)
+        result = {"ok": True, "reason": "", "taxon_id": node.id,
+                  "taxon_name": node.scientific_name, "reference_id": reference_id,
+                  "capture_session_id": capture_session_id or ""}
+    refresh_centroids_for([result["taxon_id"]])
+    return result
+
+
+def learning_summary(capture_session_id: str) -> dict[str, Any]:
+    from src.annodb.connection import session_scope
+    from src.annodb.fishial_learning import session_summary
+
+    _ensure_db()
+    with session_scope() as session:
+        return session_summary(session, capture_session_id)
+
+
+def undo_session_learning(capture_session_id: str) -> dict[str, Any]:
+    """« Annuler » du récapitulatif : retire ce que la session a appris."""
+    from src.annodb.connection import session_scope
+    from src.annodb.fishial_learning import undo_session
+
+    _ensure_db()
+    with session_scope() as session:
+        result = undo_session(session, capture_session_id)
+    refresh_centroids_for(result["taxa"])
+    return result
+
+
+def library_summary() -> dict[str, Any]:
+    """Références actives du poste et espèces que la bibliothèque propose.
+
+    Deux requêtes de comptage, sans décoder un seul vecteur : appelée depuis
+    le fil de l'interface (ligne « IA », récapitulatif), elle reste rapide.
+    Mêmes règles que `active_reference_vectors`, au contrôle de dimension près.
+    """
+    from sqlalchemy import func, select
+    from src.annodb.connection import session_scope
+    from src.annodb.identification import authoritative_identification_clause
+    from src.annodb.models import SpatialAnnotation, TaxonReferenceEmbedding as Ref
+
+    _ensure_db()
+    min_refs = _minimum_reference_count()
+    counts: Counter[str] = Counter()
+    with session_scope() as session:
+        linked = session.execute(
+            select(Ref.taxon_node_id, func.count(Ref.id))
+            .join(SpatialAnnotation, SpatialAnnotation.id == Ref.spatial_annotation_id)
+            .where(SpatialAnnotation.taxon_node_id == Ref.taxon_node_id,
+                   authoritative_identification_clause(SpatialAnnotation))
+            .group_by(Ref.taxon_node_id)
+        ).all()
+        legacy = session.execute(
+            select(Ref.taxon_node_id, func.count(Ref.id))
+            .where(Ref.spatial_annotation_id.is_(None),
+                   Ref.source.in_(("validated", "manual", "cvat")))
+            .group_by(Ref.taxon_node_id)
+        ).all()
+        for taxon_id, count in (*linked, *legacy):
+            counts[str(taxon_id)] += int(count)
+    return {
+        "references": int(sum(counts.values())),
+        "species": len(counts),
+        "proposable_species": sum(1 for n in counts.values() if n >= min_refs),
+        "min_refs": min_refs,
+    }
 
 
 def export_local_library(output_root: str | Path) -> dict[str, Any]:

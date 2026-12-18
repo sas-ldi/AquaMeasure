@@ -84,10 +84,19 @@ class MediaSessionUnicityTest(TempDbCase):
             self.assertEqual(row.status, sessions_mod.STATUS_PLANNED)
 
     def test_reattache_sur_la_meme_session_autorisee(self):
+        # Rattacher à sa propre session est permis. L'offset figé à la
+        # première attache (2440) reste tant que la synchro n'est pas
+        # revalidée explicitement (`refreeze_offset`, règle du 24/09/2026).
         with session_scope(self.db_path) as db:
             row = sessions_mod.attach_media_pair(
                 db, self.first_id, left_media_id=self.left_id,
                 right_media_id=self.right_id, frame_offset=2500,
+            )
+            self.assertEqual(row.frame_offset, 2440)
+            row = sessions_mod.attach_media_pair(
+                db, self.first_id, left_media_id=self.left_id,
+                right_media_id=self.right_id, frame_offset=2500,
+                refreeze_offset=True,
             )
             self.assertEqual(row.frame_offset, 2500)
 

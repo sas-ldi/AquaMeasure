@@ -42,14 +42,14 @@ class AnnotatorTableTest(AnnotatorCase):
     def test_creation_et_memorisation(self):
         with session_scope(self.db_path) as db:
             row = annotators.create_annotator(
-                db, display_name="Pierrick Dupont", orcid="0000-0002-1825-0097",
+                db, display_name="Camille Martin", orcid="0000-0002-1825-0097",
             )
             annotator_id = row.id
         with session_scope(self.db_path) as db:
             annotators.set_current_annotator(db, annotator_id)
         with session_scope(self.db_path) as db:
             self.assertFalse(annotators.needs_identity(db))
-            self.assertEqual(annotators.current_author_name(db), "Pierrick Dupont")
+            self.assertEqual(annotators.current_author_name(db), "Camille Martin")
             self.assertEqual(
                 annotators.current_annotator(db).orcid, "0000-0002-1825-0097",
             )
@@ -116,7 +116,7 @@ class AnnotatorTableTest(AnnotatorCase):
         self.assertEqual(annotators.normalize_orcid("0000-0002-1825-009x"),
                          "0000-0002-1825-009X")
         with self.assertRaises(ValueError):
-            annotators.normalize_orcid("Pierrick")
+            annotators.normalize_orcid("Camille")
 
     def test_identite_unique_retenue_sans_reglage(self):
         """Une seule identite en base : inutile de demander laquelle."""
@@ -147,7 +147,7 @@ class AuthorOnWritesTest(AnnotatorCase):
             db.add(track)
             db.flush()
             self.track_id = track.id
-            annotators.create_annotator(db, display_name="Pierrick")
+            annotators.create_annotator(db, display_name="Camille")
 
     def test_annotation_signee_par_l_annotateur_courant(self):
         with session_scope(self.db_path) as db:
@@ -161,7 +161,7 @@ class AuthorOnWritesTest(AnnotatorCase):
         with session_scope(self.db_path) as db:
             from src.annodb.models import SpatialAnnotation
 
-            self.assertEqual(db.get(SpatialAnnotation, ann_id).author, "Pierrick")
+            self.assertEqual(db.get(SpatialAnnotation, ann_id).author, "Camille")
 
     def test_evenement_signe_par_l_annotateur_courant(self):
         from src.annodb.events import add_temporal_event
@@ -173,7 +173,7 @@ class AuthorOnWritesTest(AnnotatorCase):
             )
             ev_id = ev.id
         with session_scope(self.db_path) as db:
-            self.assertEqual(db.get(TemporalEvent, ev_id).author, "Pierrick")
+            self.assertEqual(db.get(TemporalEvent, ev_id).author, "Camille")
 
     def test_annotateur_inconnu_laisse_author_vide(self):
         """Pas d'identite = `author` NULL, jamais une identite inventee."""

@@ -48,6 +48,8 @@ detectors.state.json
 camera_parameters/
 data/
 !src/annotations/data/
+# Courbes de flash de référence lues par les tests de synchronisation.
+!tests/interface/data/
 src/annotations/data/*
 !src/annotations/data/.gitkeep
 *.db
@@ -70,3 +72,6 @@ src/interface/qml/AquaMeasure/
 src/interface/tools/output/
 docs/images/geometry.json
 docs/images/annotated/
+docs/images/brut/
+docs/images/bouchees/
+logs/

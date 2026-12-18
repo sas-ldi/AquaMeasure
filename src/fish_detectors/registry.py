@@ -26,6 +26,66 @@ from fish_detectors.spec import BBOX_KEYS, DetectorSpec, normalize_boxes
 # deux ne doit devenir le choix implicite d'une nouvelle installation.
 _PREFERRED = ("fishial-detector-v26", "cfd-yolov12x", "aquameasure-public")
 
+# Poste sans carte graphique (le PC du client) : le petit modele passe en tete,
+# dans sa version ONNX. Mesure du 29/11/2026 sur processeur (Ryzen 7 5700X,
+# poste charge a 70-100 % par d'autres travaux, image 1920x1080 de la video du
+# client) : `aquameasure-public-onnx` 0,06 a 0,13 s par image, 17 poissons ;
+# le meme modele sous PyTorch 0,18 a 6,7 s, 19 poissons ; `cfd-yolov12x`
+# 14,5 a 42 s et 1 poisson ; Megalodon 10 a 16 s.
+#
+# Detecteur Fishial (YOLO26 nano, 131 Mo, entree native 640, inference a
+# 1280 px) : mesure du 07/12/2026 sur l'image 9060 de `gauche.MP4`, 27 poissons
+# a cadres serres contre 18, 0,45 a 0,52 s par image (decision D21 : le mettre
+# en tete, a confirmer sur d'autres images). Confirmation du meme jour sur cinq
+# autres images de quatre videos : resultat partage. Meilleur sur deux images
+# de mai (23 contre 12, 15 contre 4), egal sur une du 9 juillet (28 contre 29,
+# sans le gros poisson pres de la camera), moins bon sur deux (10 contre 14 ;
+# mire tenue dans l'eau : aucun poisson et deux cadres sur la personne, contre
+# 5 poissons) ; 0,46 a 0,67 s par image contre 0,03 a 0,05 s. D21 n'est donc
+# pas confirmee et l'ordre ne change pas : Fishial reste choisissable, jamais
+# implicite sur processeur. Details : interface/docs/DETECTEURS.md,
+# section « PC sans carte graphique », et
+# design/retours-terrain-2026-10/20-finition-decembre.md (D21).
+_PREFERRED_CPU = (
+    "aquameasure-public-onnx",
+    "aquameasure-public",
+    "cfd-rfdetr-nano",
+    "fishial-detector-v26",
+    "cfd-yolov12x",
+)
+
+
+# Détecteur de contrôle du suivi d'un poisson : il ne regarde qu'une fenêtre
+# autour du poisson suivi, toutes les quelques images. Le plus petit d'abord,
+# quel que soit le détecteur actif : mesure du 07/12/2026 sur processeur,
+# 35 ms par fenêtre pour `aquameasure-public-onnx`, 1,6 s pour `cfd-yolov12x`
+# (design/retours-terrain-2026-10/24-suivi-rapide.md).
+_FOLLOW_PREFERRED = (
+    "aquameasure-public-onnx",
+    "aquameasure-public",
+    "aquameasure-custom",
+)
+
+# Plus aucun détecteur de contrôle ne se charge (fichier abîmé ou tronqué) :
+# raison affichée après « Suivi indisponible : », sans chemin ni code.
+FOLLOW_UNREADABLE_REASON = "le modèle de contrôle est illisible. Réinstallez les modèles"
+
+
+class FollowDetectorUnreadable(RuntimeError):
+    """Des détecteurs de contrôle sont installés, aucun ne se charge."""
+
+    def __init__(self) -> None:
+        super().__init__(FOLLOW_UNREADABLE_REASON)
+
+
+def preferred_order(gpu: bool | None = None) -> tuple[str, ...]:
+    """Ordre de repli des detecteurs, selon que le poste a une carte graphique."""
+    if gpu is None:
+        from fish_detectors.cpu import cuda_possible
+
+        gpu = cuda_possible()
+    return _PREFERRED if gpu else _PREFERRED_CPU
+
 
 class DetectorStatus:
     """Etat d'installation d'un modele, tel qu'affiche dans l'UI."""
@@ -130,6 +190,9 @@ class DetectorRegistry:
         self._state: dict[str, Any] = {}
         # sha256 des poids reellement charges, par (chemin, taille, mtime).
         self._weights_sha_cache: dict[tuple, str] = {}
+        # Détecteurs de contrôle du suivi : chargement réel essayé une fois,
+        # par (modèle, chemin, taille, mtime) -> True s'il s'est chargé.
+        self._follow_loads: dict[tuple, bool] = {}
         load_all(store.repo_root())
         self.reload()
 
@@ -146,15 +209,38 @@ class DetectorRegistry:
                 self._active_id = self._auto_select()
 
     def _auto_select(self) -> str:
-        for detector_id in _PREFERRED:
+        """Detecteur implicite d'une installation qui n'en a choisi aucun.
+
+        D'abord un detecteur pret, dans l'ordre adapte au poste. Faute de quoi,
+        un detecteur dont les poids sont la (il ne manque qu'un composant,
+        l'ecran le dira) ; jamais un modele sans poids pris au hasard : c'est
+        ainsi que « AquaMeasure - modele maison », premier du catalogue mais
+        sans aucun fichier, s'affichait « indisponible » sur un poste ou torch
+        manquait, alors que d'autres poids etaient presents.
+        """
+        suggested = self.suggest()
+        if suggested:
+            return suggested
+        order = preferred_order()
+        for detector_id in [*order, *self._specs]:
+            status = self.status(detector_id)
+            if status and status.weights_present:
+                return detector_id
+        for detector_id in order:
+            if detector_id in self._specs:
+                return detector_id
+        return next(iter(self._specs), "")
+
+    def suggest(self, exclude: str = "") -> str:
+        """Meilleur detecteur pret sur ce poste, autre que `exclude`, ou vide."""
+        order = preferred_order()
+        for detector_id in [*order, *self._specs]:
+            if detector_id == exclude:
+                continue
             status = self.status(detector_id)
             if status and status.usable:
                 return detector_id
-        for spec in self._specs.values():
-            status = self.status(spec.id)
-            if status and status.usable:
-                return spec.id
-        return next(iter(self._specs), "")
+        return ""
 
     def specs(self) -> list[DetectorSpec]:
         return list(self._specs.values())
@@ -454,6 +540,96 @@ class DetectorRegistry:
             "Aucun modele compatible tracking installe "
             "(le tracking ByteTrack exige un modele Ultralytics)"
         )
+
+    def _follow_candidates(self) -> list[DetectorStatus]:
+        """Détecteurs de contrôle prêts sur disque, dans l'ordre d'essai : le
+        plus petit modèle d'abord, puis l'actif, puis l'ordre du poste."""
+        out, seen = [], set()
+        for detector_id in (*_FOLLOW_PREFERRED, self._active_id, *preferred_order()):
+            spec = self._specs.get(detector_id)
+            if detector_id in seen or spec is None or spec.backend == "sam3":
+                continue
+            seen.add(detector_id)
+            status = self.status(detector_id)
+            if status and status.usable:
+                out.append(status)
+        return out
+
+    @staticmethod
+    def _follow_key(status: DetectorStatus) -> tuple:
+        try:
+            stat = Path(status.weights).stat() if status.weights else None
+        except OSError:
+            stat = None
+        return (status.spec.id, str(status.weights or ""),
+                stat.st_size if stat else -1, stat.st_mtime if stat else -1)
+
+    def _load_follow(self, status: DetectorStatus) -> DetectorBackend | None:
+        """Charge une instance privée ; None (et mémorisé) si elle ne se
+        charge pas. Un modèle qui a échoué n'est plus jamais réessayé tant
+        que son fichier ne change pas."""
+        key = self._follow_key(status)
+        if self._follow_loads.get(key) is False:
+            return None
+        backend_cls = get_backend(status.spec.backend)
+        try:
+            instance = backend_cls(status.spec, status.weights)
+            instance.load()
+        except Exception:  # noqa: BLE001 - fichier abîmé : modèle suivant
+            self._follow_loads[key] = False
+            return None
+        self._follow_loads[key] = True
+        return instance
+
+    def follow_detector_id(self, *, verify: bool = False) -> str:
+        """Détecteur de contrôle du suivi d'un poisson, vide si aucun.
+
+        Sans `verify`, aucun modèle n'est chargé : ceux qui ont déjà échoué
+        sont seulement écartés. Avec `verify`, le premier pas encore essayé est
+        chargé une fois pour de vrai (résultat gardé).
+        """
+        for status in self._follow_candidates():
+            known = self._follow_loads.get(self._follow_key(status))
+            if known is False:
+                continue
+            if known is None and verify and self._load_follow(status) is None:
+                continue
+            return status.spec.id
+        return ""
+
+    def follow_unavailable_reason(self) -> str:
+        """Pourquoi aucun détecteur de contrôle, vide si l'un est prêt ou si
+        aucun n'est installé (la raison « aucun modèle » est celle de l'appelant)."""
+        candidates = self._follow_candidates()
+        if candidates and all(self._follow_loads.get(self._follow_key(s)) is False
+                              for s in candidates):
+            return FOLLOW_UNREADABLE_REASON
+        return ""
+
+    def follow_detector_failed(self, detector_id: str) -> None:
+        """Un détecteur de contrôle chargé a planté pendant l'inférence :
+        écarté comme un fichier abîmé, le suivant prend la place (relecture
+        du 07/12 : la personne voyait le message brut du moteur)."""
+        for status in self._follow_candidates():
+            if status.spec.id == detector_id:
+                self._follow_loads[self._follow_key(status)] = False
+
+    def follow_detector(self) -> tuple[DetectorBackend, DetectorSpec]:
+        """Instance privée du détecteur de contrôle, pour le fil du suivi.
+
+        Jamais l'instance partagée du registre : deux inférences concurrentes
+        sur le même objet (détection de l'interface et suivi) font planter
+        certains moteurs. Un modèle qui ne se charge pas cède la place au
+        suivant ; s'il n'en reste aucun : `FollowDetectorUnreadable`.
+        """
+        candidates = self._follow_candidates()
+        if not candidates:
+            raise RuntimeError("Aucun détecteur installé pour suivre un poisson")
+        for status in candidates:
+            instance = self._load_follow(status)
+            if instance is not None:
+                return instance, status.spec
+        raise FollowDetectorUnreadable()
 
     # -- installation -----------------------------------------------------
 

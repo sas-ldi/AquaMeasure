@@ -136,6 +136,11 @@ class _TrackerStub:
     def __init__(self, db_track_id: str):
         self._db_track_id = db_track_id
         self.follow_calls: list[tuple] = []
+        # Dernière image sûre gardée par le suivi (« Arrêter »), et les
+        # passages retirés entiers (« Annuler »).
+        self.kept_until = 2
+        self.flushed = 0
+        self.discarded: list[int] = []
 
     def request_follow(self, box, start_abs, end_abs, logical_id):
         self.follow_calls.append((dict(box), int(start_abs), int(end_abs)))
@@ -152,6 +157,24 @@ class _TrackerStub:
 
     def cancel(self):
         return None
+
+    def flush_now(self, timeout: float = 5.0) -> bool:
+        self.flushed += 1
+        return True
+
+    def follow_track(self, generation: int):
+        return (7, self.kept_until) if self.follow_calls and generation == 1 else None
+
+    def discard_follow(self, generation: int) -> int:
+        self.discarded.append(int(generation))
+        return 0
+
+    def protect_track(self, track_id: int, frames, db_track_id: str,
+                      keyframes=(), boxes=None) -> int:
+        # « Début » sur un poisson qui a déjà une piste : le vrai fil la
+        # prolonge ; ce stub rend toujours la piste qu'on lui a donnée.
+        self.protected = (int(track_id), list(frames), db_track_id)
+        return 0
 
 
 class _BlockedThread:
@@ -220,7 +243,12 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
 
     def tearDown(self):
         from src.annodb import connection
+        from src.controllers import data_controller
 
+        # Un fil du contrôleur (aperçu Fishial, écriture) peut encore tenir
+        # la base : on l'attend, borné, avant d'effacer le dossier.
+        self.assertTrue(data_controller.wait_for_workers(10.0),
+                        "un fil du contrôleur n'a pas rendu la base")
         if connection._engine is not None:
             connection._engine.dispose()
             connection._engine = None
@@ -269,6 +297,30 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
             ann = session.get(SpatialAnnotation, rows[0]["ann_id"])
             self.assertIsNotNone(ann.reviewed_by)
 
+    def test_sans_espece_reste_a_identifier_et_na_reste_non_identifiable(self):
+        """Ce que « Enregistrer sans espèce » envoie (espèce vide) reste à identifier.
+
+        La fiche passe une espèce vide (FishWorkflowPanel) ; NA, choisi dans
+        la liste, est l'autre geste : « non identifiable », relu et tranché.
+        """
+        import fish_annotate as fa
+        fa.create_annotator("Integration Test")
+        data = DataController(self.measure, _FishStub([self.box]))
+        data.selectBoxExplicit(0)
+        with patch("src.controllers.data_controller.threading.Thread", _ImmediateThread):
+            data.saveFish("", "", "")
+        rows = fa.list_observations(media_path=str(self.media))
+        self.assertEqual(len(rows), 1)
+        self.assertNotEqual(rows[0]["identification_status"], "identified")
+        self.assertFalse(rows[0]["species_is_na"])
+        self.assertIn("identification à faire", data.statusText)
+        self.assertNotIn("non identifiable", data.statusText)
+        data.saveSelectedRow("", "", "NA")
+        with session_scope() as session:
+            ann = session.get(SpatialAnnotation, rows[0]["ann_id"])
+            self.assertTrue(ann.species_is_na)
+            self.assertIsNotNone(ann.reviewed_by)
+
     def test_detach_keeps_track_samples_and_events(self):
         import fish_annotate as fa
         from sqlalchemy import select, func
@@ -294,18 +346,39 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
             self.assertEqual(session.scalar(select(func.count()).select_from(TemporalEvent).where(TemporalEvent.track_id == track_id)), 2)
 
     def test_manual_box_classifies_displayed_crop_before_any_write(self):
+        """Lot H2 : le cadre tracé ne classe plus dans le fil de l'interface ;
+        sa fiche, à l'ouverture, lance la même classification que le clic
+        droit, en arrière-plan, sur l'image rectifiée affichée, avant toute
+        écriture."""
         import fish_annotate as fa
         import numpy as np
         frame = np.zeros((80, 100, 3), dtype=np.uint8)
         fish = FishController(self.measure)
         fish._fishial_ready = True
-        def classify(actual, boxes):
-            self.assertIs(actual, frame)
-            return [{**boxes[0], "species_name": "Acanthurus sp.", "species_conf": 0.8}]
-        with patch.object(self.measure, "rectified_pair", return_value=(frame, None, None, None)), patch("fishial_classify.is_available", return_value=True), patch("fishial_classify.classify_boxes", side_effect=classify) as classified:
+        seen = []
+
+        def classify(actual, box):
+            seen.append((actual, box))
+            return {"species_name": "Acanthurus sp.", "species_conf": 0.8,
+                    "species_top3": [], "gallery_match": False}
+        with patch.object(self.measure, "rectified_pair", return_value=(frame, None, None, None)), \
+                patch("fishial_gallery.classify_with_gallery", side_effect=classify) as classified:
             fish.addManualBox(10, 20, 60, 70)
+            classified.assert_not_called()                 # rien dans le fil de l'interface
+            data = DataController(self.measure, fish)
+            fish.set_data_controller(data)
+            data.selectBoxExplicit(0)
+            deadline = time.perf_counter() + 5
+            while data.draftFishialState == "running" and time.perf_counter() < deadline:
+                QCoreApplication.processEvents()
+                time.sleep(0.01)
         classified.assert_called_once()
-        self.assertEqual(fish.lastBoxAtIndex(0)["speciesName"], "Acanthurus sp.")
+        self.assertIs(seen[0][0], frame)
+        self.assertEqual((seen[0][1]["x1"], seen[0][1]["y2"]), (10.0, 70.0))
+        self.assertEqual(data.draftFishialState, "done")
+        # « Acanthurus sp. » n'est pas un taxon de la liste de référence : la
+        # proposition remonte à son genre (règle du 18/12/2026).
+        self.assertEqual((data.editGenus, data.editSpecies), ("Acanthurus", ""))
         self.assertEqual(fa.list_observations(media_path=str(self.media)), [])
 
     def test_validated_identity_survives_tracking_replay_correction_and_detach(self):
@@ -322,7 +395,8 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
         self.assertEqual(live["identificationSource"], "validated")
         self.assertEqual(live["speciesConf"], 0)
         other = fish._boxes_for_qml([{**auto_box, "track_id": 99}])[0]
-        self.assertEqual(other["speciesName"], "Cyprinus rubrofuscus")
+        # Espèce hors de la liste de référence : l'étiquette dit son genre.
+        self.assertEqual(other["speciesName"], "Cyprinus")
         self.assertEqual(data.attachObservationToTrack(ann_id, track_id), fa.LINK_LINKED)
         fish._graze_seed_ann_id = ""
         # Un controleur neuf prouve que le nom vient de la base, pas du focus.
@@ -335,7 +409,8 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
         data.saveSelectedRow("Scaridae", "Scarus", "Scarus ghobban")
         self.assertEqual(replay._boxes_for_qml([auto_box])[0]["speciesName"], "Scarus ghobban")
         data.detachSelectedObservationFromTrack()
-        self.assertEqual(replay._boxes_for_qml([auto_box])[0]["speciesName"], "Cyprinus rubrofuscus")
+        # Retour au nom de l'IA, passé par la liste de référence : son genre.
+        self.assertEqual(replay._boxes_for_qml([auto_box])[0]["speciesName"], "Cyprinus")
 
     def test_single_save_action_creates_then_corrects_the_same_fish(self):
         import fish_annotate as fa
@@ -434,7 +509,7 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
     def test_right_click_prefills_taxonomy_without_writing_a_row(self):
         import fish_annotate as fa
 
-        fish = _FishStub([{**self.box, "speciesName": "Acanthurus sp."}])
+        fish = _FishStub([{**self.box, "speciesName": "Acanthurus sp.", "speciesConf": 0.9}])
         data = DataController(self.measure, fish)
 
         data.selectBoxExplicit(0)
@@ -442,7 +517,8 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
         self.assertTrue(data.draftActive)
         self.assertEqual(data.editFamily, "Acanthuridae")
         self.assertEqual(data.editGenus, "Acanthurus")
-        self.assertEqual(data.editSpecies, "Acanthurus sp.")
+        # Hors de la liste de référence : remonté au genre (règle du 18/12/2026).
+        self.assertEqual(data.editSpecies, "")
         self.assertEqual(data.selectedAnnId, "")
         self.assertFalse(data.registryRowDirty)
         self.assertEqual(fa.list_observations(media_path=str(self.media)), [])
@@ -451,7 +527,9 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
         """Sans espèce Fishial, la classe du détecteur propose au moins la famille."""
         import fish_annotate as fa
 
-        fish = _FishStub([{**self.box, "clsName": "Scaridae"}])
+        # Détection sûre (au-dessus du seuil de préremplissage) ; sous le
+        # seuil, la classe reste une suggestion (test_mesure_justesse_2026_12).
+        fish = _FishStub([{**self.box, "clsName": "Scaridae", "conf": 0.9}])
         data = DataController(self.measure, fish)
 
         data.selectBoxExplicit(0)
@@ -480,8 +558,8 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
     def test_one_gesture_writes_taxon_and_length_together(self):
         import fish_annotate as fa
 
-        fa.create_annotator("Pierrick Test")
-        fish = _FishStub([{**self.box, "speciesName": "Acanthurus sp."}])
+        fa.create_annotator("Camille Test")
+        fish = _FishStub([{**self.box, "speciesName": "Acanthurus sp.", "speciesConf": 0.9}])
         data = DataController(self.measure, fish)
         data.selectBoxExplicit(0)
         self.measure.distanceMm = 208.3
@@ -557,14 +635,20 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
     def test_clearing_the_selection_closes_the_draft_without_writing(self):
         import fish_annotate as fa
 
-        fish = _FishStub([{**self.box, "speciesName": "Acanthurus sp."}])
+        fish = _FishStub([{**self.box, "speciesName": "Acanthurus sp.", "speciesConf": 0.9}])
         data = DataController(self.measure, fish)
         data.selectBoxExplicit(0)
         self.measure.distanceMm = 99.0
         data.onStereoMeasureChanged()
         self.assertTrue(data.draftActive)
 
+        # Une fiche mesurée ne se ferme plus en silence (recette du 29/11) :
+        # Échap demande d'abord ; « Abandonner » la ferme sans rien écrire.
         data.clearSelection()
+        self.assertTrue(data.leaveAsked)
+        self.assertTrue(data.draftActive)
+        self.assertEqual(fa.list_observations(media_path=str(self.media)), [])
+        data.leaveDiscard()
 
         self.assertFalse(data.draftActive)
         self.assertEqual(data.editFamily, "")
@@ -898,10 +982,14 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
         )
         self.assertEqual(fish._tracker.follow_calls[0][1:], (3, 5))
 
-        # Le suivi n'a rien écrit : la fiche est vide d'événements.
-        self.assertEqual(data.selectedObservationEvents, [])
-
-        self._seed_existing_interval(data, ann_id, produced, 3, 5)
+        # Lot U : le suivi a écrit sa durée, une seule, sur la piste. Elle se
+        # lit comme celles d'avant, posées par l'ancienne écriture.
+        self.assertEqual(len(fa.list_grazing_intervals(str(self.media))), 1)
+        row_index = next(
+            i for i in range(data.registry.rowCount())
+            if data.registry.row_at(i).get("ann_id") == ann_id
+        )
+        data.loadRegistryRow(row_index)
 
         events = data.selectedObservationEvents
         self.assertEqual(
@@ -944,25 +1032,32 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
         self.assertEqual(stored["track_id"], other)
         self.assertEqual(fish.grazingWorkflowState, "warning")
         self.assertIn("appartient déjà à une autre piste", fish.grazingWorkflowMessage)
+        # Lot U (R-DURÉE-GARDÉE) : la durée bornée n'est pas perdue pour
+        # autant. Elle va sur la piste que porte le poisson, jamais sur
+        # celle du suivi qu'il n'a pas reçue.
+        intervals = fa.list_grazing_intervals(str(self.media))
+        self.assertEqual([row["track_db_id"] for row in intervals], [other])
         # Un intervalle posé sur la piste du suivi ne doit surtout pas
         # s'afficher sur la fiche d'un poisson rattaché à une AUTRE piste.
         self._seed_existing_interval(data, ann_id, produced, 3, 5)
         intervals = fa.list_grazing_intervals(str(self.media))
-        self.assertEqual([row["track_db_id"] for row in intervals], [produced])
-        self.assertEqual(data.selectedObservationEvents, [])
+        self.assertEqual(sorted(row["track_db_id"] for row in intervals), sorted([other, produced]))
+        self.assertEqual([(item["scope"], item["detail"]) for item in data.selectedObservationEvents],
+                         [("interval", "f3→f5")])
 
-    def _run_track_follow(self, fish, produced_track_id: str, behavior_key=None, after_begin=None):
-        """« In » sur le poisson sélectionné, navigation, puis « Out »."""
-        if behavior_key:
-            self.assertTrue(fish.beginBehaviorFollow(behavior_key))
-        else:
-            fish.beginTrackFollow()
+    def _run_track_follow(self, fish, produced_track_id: str, behavior_key="grazing",
+                          after_begin=None):
+        """Le geste sur le poisson sélectionné, navigation, puis le même geste.
+
+        Lot U : un suivi a toujours un type (le suivi sans type est retiré).
+        """
+        self.assertTrue(fish.toggleFollow(behavior_key), fish.grazingWorkflowMessage)
         self.assertEqual(fish.grazingWorkflowState, "marked")
         if after_begin:
             after_begin()
         self.measure.frameIndex = 3
         fish._tracker = _TrackerStub(produced_track_id)
-        fish.finishTrackFollow()
+        self.assertTrue(fish.toggleFollow(behavior_key), fish.statusText)
         self.assertEqual(fish.grazingWorkflowState, "tracking")
         fish._assist_track_external_id = 7
         fish._assist_on_finished()
@@ -1027,8 +1122,13 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
         self.assertTrue(fish.beginBehaviorFollow("grazing"))
         fish.cancelGrazingAnalysis()
         self.assertEqual(fish.trackFollowBehaviorKey, "")
-        self._run_track_follow(fish, produced)
         self.assertEqual(fa.list_grazing_intervals(str(self.media)), [])
+        # Le type abandonné ne passe pas au suivi d'après, d'un autre type.
+        other_type = data.createEventTypeQuick("Passage suivi", "interval")
+        self.assertTrue(other_type)
+        self._run_track_follow(fish, produced, behavior_key=other_type)
+        self.assertEqual([r["event_type"] for r in fa.list_grazing_intervals(str(self.media))],
+                         [other_type])
 
     def test_duration_does_not_annotate_a_conflicting_track(self):
         import fish_annotate as fa
@@ -1038,7 +1138,10 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
                                after_begin=lambda: data.attachObservationToTrack(ann_id, other))
         self.assertEqual(fish.grazingWorkflowState, "warning")
         self.assertEqual(fa.list_observations(ann_id=ann_id)[0]["track_id"], other)
-        self.assertEqual(fa.list_grazing_intervals(str(self.media)), [])
+        # La piste en conflit n'est jamais annotée ; la durée bornée, elle,
+        # reste sur la piste du poisson (lot U, R-DURÉE-GARDÉE).
+        self.assertEqual([r["track_db_id"] for r in fa.list_grazing_intervals(str(self.media))],
+                         [other])
 
     def test_add_and_remove_duration_on_existing_track_preserves_points(self):
         import fish_annotate as fa
@@ -1051,18 +1154,22 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
         self.assertTrue(pecks.markAtCurrentFrame())
         with patch.object(fish, "_init_tracker", side_effect=AssertionError("Ne pas recalculer la piste")), \
              patch.object(fish, "_launch_assist_segment", side_effect=AssertionError("Ne pas relancer le suivi")):
+            # Lot U (S3 bis) : une plage déjà entièrement suivie s'écrit sans
+            # recalcul. Fin avant le début : refusée, le suivi reste ouvert.
             self.assertTrue(fish.beginBehaviorFollow("grazing"))
-            self.measure.frameIndex = 9
+            self.measure.frameIndex = 0
             fish.finishTrackFollow()
             self.assertTrue(fish.trackFollowStartMarked)
-            self.assertEqual(fa.list_grazing_intervals(str(self.media)), [])
-            self.measure.frameIndex = 3
+            self.assertEqual(len(fa.list_grazing_intervals(str(self.media))), 1)
+            self.measure.frameIndex = 2
             fish.finishTrackFollow()
         self.assertEqual(fish.grazingWorkflowState, "success")
         self.assertEqual(fa.list_observations(ann_id=ann_id)[0]["track_id"], produced)
-        self.assertEqual(len(fa.list_grazing_intervals(str(self.media))), 1)
-        interval = next(row for row in data.selectedObservationEvents if row["scope"] == "interval")
-        self.assertTrue(data.deleteSelectedDurationEvent(interval["eventId"]))
+        self.assertEqual(sorted((r["frame_start_abs"], r["frame_end_abs"])
+                                for r in fa.list_grazing_intervals(str(self.media))),
+                         [(3, 4), (3, 5)])
+        for interval in [row for row in data.selectedObservationEvents if row["scope"] == "interval"]:
+            self.assertTrue(data.deleteSelectedDurationEvent(interval["eventId"]))
         self.assertEqual(fa.list_grazing_intervals(str(self.media)), [])
         self.assertEqual(len(fa.list_behavior_points(str(self.media))), 1)
         self.assertEqual(fa.list_observations(ann_id=ann_id)[0]["track_id"], produced)
@@ -1074,7 +1181,9 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
         self.assertFalse(fish.trackFollowActive)
 
     def test_track_follow_links_the_track_without_writing_any_interval(self):
-        """La chaîne complète du client, sans broute imposée.
+        """La chaîne complète du client. Lot U (décision du 17/12) : le suivi
+        sans type est retiré, suivre écrit la durée du comportement choisi ;
+        le nom du test est gardé, son point 2 dit la nouvelle règle.
 
         « On sélectionne le poisson et on dit que le tracking concerne ce
         poisson, on sélectionne In et Out, ça traque tout le long. Ensuite,
@@ -1098,15 +1207,16 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
         self.assertEqual(stored["external_track_id"], 7)
         self.assertEqual(stored["measurement_mm"], 214.5)
         self.assertEqual(fish.grazingWorkflowState, "success")
-        self.assertIn("Trajectoire", fish.grazingWorkflowMessage)
+        self.assertIn("Broutage", fish.grazingWorkflowMessage)
 
-        # 2. AUCUN événement d'intervalle : c'est toute la différence.
-        self.assertEqual(fa.list_grazing_intervals(str(self.media)), [])
-        self.assertEqual(data.selectedObservationEvents, [])
+        # 2. UNE durée, celle du type choisi, sur la piste : ni zéro, ni deux.
+        intervals = fa.list_grazing_intervals(str(self.media))
+        self.assertEqual([(r["event_type"], r["track_db_id"]) for r in intervals],
+                         [("grazing", produced)])
         with session_scope() as session:
             from src.annodb.models import TemporalEvent
 
-            self.assertEqual(session.query(TemporalEvent).count(), 0)
+            self.assertEqual(session.query(TemporalEvent).count(), 1)
 
         # 3. Le suivi ne laisse rien derrière lui dans la machine à états, et
         #    il n'existe plus de second cycle susceptible de s'allumer.
@@ -1143,9 +1253,9 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
         self.assertEqual([row["track_db_id"] for row in points], [produced] * 3)
         self.assertEqual([row["event_type"] for row in points],
                          [point_type["key"]] * 3)
-        # Les bouchées sont des événements ponctuels : elles ne doivent pas
-        # ressusciter un intervalle sur la fiche du poisson.
-        self.assertEqual(fa.list_grazing_intervals(str(self.media)), [])
+        # Les bouchées sont des événements ponctuels : elles n'ajoutent
+        # aucun intervalle sur la fiche du poisson.
+        self.assertEqual(len(fa.list_grazing_intervals(str(self.media))), 1)
 
         # 5. Les quatre jalons du bandeau, à la source.
         data.refreshRegistry()
@@ -1162,48 +1272,51 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
         )
         self.assertEqual(peck_row["markerCount"], 3)
 
-    def test_two_successive_follows_never_write_an_interval(self):
-        """Le geste conservé reste muet, même répété.
+    def test_two_follows_of_the_same_span_write_one_duration(self):
+        """Lot U : chaque suivi écrit sa durée, une seule fois.
 
-        Le cycle « Comportement » écrivait un intervalle à chaque fin de
-        suivi. Il a été retiré : suivre deux fois le même poisson ne doit
-        produire que des pistes, jamais un TemporalEvent.
+        Le suivi sans type a été retiré (décision du 17/12) : suivre, c'est
+        dater un comportement. Répété sur la même plage, le geste ne fait pas
+        une seconde durée et le dit.
         """
         import fish_annotate as fa
 
         fish, data, ann_id, produced, _other = self._registry_fish_and_track()
         self._run_track_follow(fish, produced)
-        self.assertEqual(fa.list_grazing_intervals(str(self.media)), [])
+        self.assertEqual(len(fa.list_grazing_intervals(str(self.media))), 1)
 
-        # Même poisson, même piste, un second aller-retour In/Out.
+        # Même poisson, même piste, la même plage une seconde fois.
         self.measure.frameIndex = 1
         data.focusSelectedObservation()
-        self._run_track_follow(fish, produced)
+        self.assertTrue(fish.toggleFollow("grazing"))
+        self.measure.frameIndex = 3
+        self.assertFalse(fish.toggleFollow("grazing"))
+        self.assertEqual(fish.statusText, "Broutage déjà marqué sur cette plage")
+        self.assertTrue(fish.trackFollowStartMarked)
+        fish.cancelGrazingAnalysis()
 
-        self.assertEqual(fa.list_grazing_intervals(str(self.media)), [])
-        self.assertEqual(data.selectedObservationEvents, [])
+        self.assertEqual(len(fa.list_grazing_intervals(str(self.media))), 1)
         with session_scope() as session:
             from src.annodb.models import TemporalEvent
 
-            self.assertEqual(session.query(TemporalEvent).count(), 0)
+            self.assertEqual(session.query(TemporalEvent).count(), 1)
         self.assertEqual(fa.list_observations(ann_id=ann_id)[0]["track_id"], produced)
-        self.assertEqual(fish.grazingWorkflowState, "success")
 
-    def test_track_follow_refuses_a_fish_that_has_no_registry_line(self):
+    def test_follow_refuses_when_no_saved_fish_is_open(self):
         """Une piste rattachée à rien reproduirait la coupure à réparer."""
         import fish_annotate as fa
 
         fish = FishController(self.measure)
         data = DataController(self.measure, fish)
         fish.set_data_controller(data)
+        data.loadEventTypes()
         fish._last_boxes = [dict(self.box)]
         fish._publish_overlay()
         fish.setSelectedFishIndex(0)
         self.assertTrue(fish.behaviorSeedReady)
 
-        fish.beginTrackFollow()
-        self.assertEqual(fish.grazingWorkflowState, "error")
-        self.assertIn("Enregistrez d'abord ce poisson", fish.grazingWorkflowMessage)
+        self.assertFalse(fish.toggleFollow("grazing"))
+        self.assertEqual(fish.statusText, data.NO_FISH_TEXT)
         self.assertFalse(fish.trackFollowStartMarked)
         self.assertFalse(fish.trackFollowActive)
 
@@ -1216,26 +1329,28 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
             self.assertEqual(session.query(TemporalEvent).count(), 0)
 
     def test_a_second_in_never_destroys_the_one_already_posted(self):
-        """Un seul cycle : un « In » de plus ne doit pas effacer le premier.
+        """Un seul cycle : un début de plus ne doit pas effacer le premier.
 
         Deux cycles se partageaient la machine à états et pouvaient s'écraser
         l'un l'autre ; il n'en reste qu'un, mais le garde-fou vaut toujours
-        pour un double clic ou un « In » posé depuis l'autre volet.
+        pour un début posé depuis un autre chemin que le geste.
         """
+        from src.controllers.fish_controller import FOLLOW_ENGAGED_TEXT
+
         fish, _data, _ann_id, produced, _other = self._registry_fish_and_track()
 
-        fish.beginTrackFollow()
+        self.assertTrue(fish.toggleFollow("grazing"))
         self.assertTrue(fish.trackFollowStartMarked)
         self.assertTrue(fish.trackFollowActive)
         start = fish.grazingStartFrame
 
         self.measure.frameIndex = 4
-        fish.beginTrackFollow()
-        self.assertTrue(fish.trackFollowStartMarked, "le In a été perdu")
-        self.assertEqual(fish.grazingStartFrame, start, "le In a été déplacé")
-        self.assertIn("suivi est déjà engagé", fish.statusText)
+        self.assertFalse(fish.beginBehaviorFollow("grazing"))
+        self.assertTrue(fish.trackFollowStartMarked, "le début a été perdu")
+        self.assertEqual(fish.grazingStartFrame, start, "le début a été déplacé")
+        self.assertEqual(fish.statusText, FOLLOW_ENGAGED_TEXT)
 
-        # Rien n'est parti au tracker tant que « Out » n'a pas été posé.
+        # Rien n'est parti au tracker tant que la fin n'a pas été posée.
         fish.cancelGrazingAnalysis()
         self.assertFalse(fish.trackFollowActive)
         self.assertEqual(len(_TrackerStub(produced).follow_calls), 0)
@@ -1245,17 +1360,53 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
 
         fish, _data, ann_id, produced, _other = self._registry_fish_and_track()
 
-        fish.beginTrackFollow()
+        self.assertTrue(fish.toggleFollow("grazing"))
         self.measure.frameIndex = 3
-        fish._tracker = _TrackerStub(produced)
-        fish.finishTrackFollow()
+        tracker = _TrackerStub(produced)
+        fish._tracker = tracker
+        self.assertTrue(fish.toggleFollow("grazing"))
         fish.cancelGrazingAnalysis()
 
+        self.assertEqual(tracker.discarded, [1])
         self.assertFalse(fish.trackFollowActive)
         self.assertEqual(fish.grazingWorkflowState, "idle")
-        self.assertIn("aucune piste enregistrée", fish.grazingWorkflowMessage)
+        self.assertIn("rien n'est gardé", fish.grazingWorkflowMessage)
         self.assertIsNone(fa.list_observations(ann_id=ann_id)[0]["track_id"])
         self.assertEqual(fa.list_grazing_intervals(str(self.media)), [])
+
+    def test_poisson_perdu_garde_et_rattache_la_partie_sure(self):
+        """Lot U (R-PERTE) : le poisson perdu, le passage se clôt seul ; ce
+        qui est sûr est gardé, rattaché au poisson du registre, et la durée
+        bornée est écrite. Plus d'attente de reprise."""
+        import fish_annotate as fa
+
+        fish, _data, ann_id, produced, _other = self._registry_fish_and_track()
+        self.assertTrue(fish.toggleFollow("grazing"))
+        self.measure.frameIndex = 3
+        tracker = _TrackerStub(produced)
+        fish._tracker = tracker
+        self.assertTrue(fish.toggleFollow("grazing"))
+        start, end = fish.grazingStartFrame, fish._graze_end_abs
+        tracker.kept_until = start + 1
+        self.measure.seekFromLeftAbsFrame = lambda frame: None   # la frise de test ne bouge pas
+        fish._on_follow_lost(
+            fish._active_follow_generation, tracker.kept_until + 1,
+            "Poisson perdu à 00:00,10 : le trajet s'arrête là.",
+        )
+
+        self.assertFalse(fish.assistWaiting)
+        self.assertEqual(tracker.discarded, [])
+        self.assertFalse(fish.trackFollowActive)
+        self.assertFalse(fish.assistActive)
+        self.assertEqual(fish.grazingWorkflowState, "warning")
+        self.assertEqual(fa.list_observations(ann_id=ann_id)[0]["track_id"], produced)
+        message = fish.grazingWorkflowMessage
+        self.assertTrue(message.startswith("Poisson perdu à 00:00,10"), message)
+        self.assertIn(f"images {start}–{tracker.kept_until}", message)
+        self.assertIn(f"suivi arrêté avant l'image {end}", message)
+        intervals = fa.list_grazing_intervals(str(self.media))
+        self.assertEqual([(r["frame_start_abs"], r["frame_end_abs"]) for r in intervals],
+                         [(start, end)])
 
     def test_short_path_measure_only_leaves_track_and_events_empty(self):
         """« Si on veut juste mesurer le poisson on peut aussi. »"""
@@ -1537,7 +1688,10 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
         # Un rechargement de calibration déclenche de nouvelles détections,
         # qui remplacent les cadres sur lesquels le brouillon était fondé.
         self.measure.loadCalibration = lambda: fish._replace_last_boxes([dict(self.box)])
-        result = {"pixel_a": (12.0, 25.0), "pixel_b": (58.0, 65.0), "length_mm": 91.2}
+        # Les deux bouts triangulés, comme les rend la vraie mesure (lot T :
+        # la longueur n'est proposée que s'ils sont à la même distance).
+        result = {"pixel_a": (12.0, 25.0), "pixel_b": (58.0, 65.0), "length_mm": 91.2,
+                  "end_a_mm": (-45.6, 0.0, 900.0), "end_b_mm": (45.6, 0.0, 900.0)}
         with (
             patch("fish_sparse_measure.measure_bbox_length_mm", return_value=result),
             patch("stereo_utils.stereo_match_disparity_rect", return_value=None),
@@ -1579,6 +1733,8 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
             "pixel_a": (12.0, 25.0),
             "pixel_b": (58.0, 65.0),
             "length_mm": 91.2,
+            "end_a_mm": (-45.6, 0.0, 900.0),
+            "end_b_mm": (45.6, 0.0, 900.0),
         }
         with (
             patch("fish_sparse_measure.measure_bbox_length_mm", return_value=result),
@@ -1777,7 +1933,13 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
 
         # C'est le geste utilisateur sur B, pas l'ancien focus registre, qui
         # verrouille désormais les quatre points et la future insertion.
-        data.selectBoxExplicit(1)
+        # Lot U : le cadre de A, enregistré, est devenu celui de son
+        # observation et passe après les détections ; B se désigne par son
+        # cadre, pas par son rang d'avant l'enregistrement.
+        index_b = next(i for i in range(fish.lastBoxCount)
+                       if fish.lastBoxAtIndex(i)["x1"] == box_b["x1"])
+        self.assertEqual(fish.lastBoxAtIndex(index_b)["savedAnnId"], "")
+        data.selectBoxExplicit(index_b)
         self.assertEqual(data.selectedAnnId, "")
         self.assertFalse(fish.focusBox.get("valid"))
         self.measure.distanceMm = 222.0
@@ -1854,10 +2016,12 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
         self.assertEqual(stats["species_count"], 0)
         self.assertEqual(stats["max_per_species"], [])
         self.assertEqual(len(timeline), 1)
+        # Rang non déterminé : cellule vide (jamais « NA »), état lisible.
         self.assertEqual(
             [timeline[0][rank] for rank in ("family", "genus", "species")],
-            ["NA", "NA", "NA"],
+            ["", "", ""],
         )
+        self.assertEqual(timeline[0]["identification_state"], "à identifier")
         self.assertIsNone(plan.class_of_annotation.get(track_id))
 
     def test_fishial_session_promotion_exposes_running_success_and_error(self):
@@ -2198,7 +2362,7 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
 
         self.assertEqual(
             data.sessionStatsSummary,
-            "MaxN 4 · 3 frame(s) validée(s) · 2 événement(s) · 5 espèce(s)",
+            "Max. vus ensemble : 4 · 3 images validées · 2 événements · 5 espèces",
         )
         self.assertNotIn("piste", data.sessionStatsSummary.lower())
         self.assertNotIn("enregistr", data.sessionStatsSummary.lower())
@@ -2311,7 +2475,7 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
     def test_bbox_sqlite_measure_na_then_real_coco_export(self):
         import fish_annotate as fa
 
-        annotator = fa.create_annotator("Pierrick Test")
+        annotator = fa.create_annotator("Camille Test")
         self.assertTrue(annotator["annotator_id"])
         fish = _FishStub([self.box])
         data = DataController(self.measure, fish)
@@ -2334,7 +2498,7 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
         self.assertEqual(created["frame_index"], 3)
         self.assertEqual(created["frame_ref"], "absolute")
         self.assertEqual(created["source"], "manual")
-        self.assertEqual(created["author"], "Pierrick Test")
+        self.assertEqual(created["author"], "Camille Test")
         self.assertAlmostEqual(created["measurement_mm"], 187.4)
         self.assertEqual(created["geometry_space"], "raw")
         self.assertEqual(created["geometry"]["ref_width"], 100)
@@ -2385,7 +2549,7 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
         self.assertEqual(attributes["geometry_space"], "raw")
         self.assertEqual(attributes["source"], "manual")
         self.assertEqual(attributes["identification_status"], "unidentifiable")
-        self.assertEqual(attributes["author"], "Pierrick Test")
+        self.assertEqual(attributes["author"], "Camille Test")
         self.assertAlmostEqual(attributes["measurement_mm"], 187.4)
         self.assertEqual(manifest["format"], "coco")
         self.assertEqual(manifest["source"]["annotation_count"], 1)

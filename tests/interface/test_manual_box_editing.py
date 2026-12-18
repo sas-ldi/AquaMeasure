@@ -21,6 +21,34 @@ if str(APP_ROOT) not in sys.path:
 from src.controllers.fish_controller import ASSIST_WAITING, FishController  # noqa: E402
 
 
+def _stub_follow(worker, process):
+    """Pilote le suivi d'un poisson par une liste de cadres par image.
+
+    Depuis décembre 2026 le suivi lit ses images par `_follow_begin` (le cadre
+    posé) et `_follow_next` (image suivante), plus par `_process`. Les tests
+    gardent leur pilote : None = image illisible, [] = poisson perdu,
+    [cadre, ...] = position confirmée.
+    """
+    repo = str(APP_ROOT.parent)
+    if repo not in sys.path:
+        sys.path.insert(0, repo)
+    from fish_track import FOLLOW_LOST, FOLLOW_SURE, FollowStep
+
+    def begin(frame, box, generation=0):
+        return process(frame, persist=False, generation=generation) is not None
+
+    def step(frame, generation=0, last=False):
+        boxes = process(frame, persist=False, generation=generation)
+        if boxes is None:
+            return None
+        if not boxes:
+            return FollowStep(FOLLOW_LOST, None)
+        return FollowStep(FOLLOW_SURE, dict(boxes[0]))
+
+    worker._follow_begin = begin
+    worker._follow_next = step
+
+
 class _MeasureStub(QObject):
     frameIndexChanged = Signal()
     playingChanged = Signal()
@@ -69,8 +97,22 @@ class _TrackerStub:
     def cancel(self):
         self.cancelled += 1
 
+    def discard_follow(self, generation):
+        self.discarded = getattr(self, "discarded", []) + [int(generation)]
+        return 0
+
     def db_track_id(self, external_track_id):
         return "track-db-7" if int(external_track_id) == 7 else ""
+
+    # La fin d'un passage écrit ce qui est sûr puis lit la piste du passage
+    # (sortie unique `_close_pass`) : la piste 7, suivie jusqu'à Out (12).
+    def flush_now(self, timeout=5.0):
+        return True
+
+    kept_until = 12
+
+    def follow_track(self, generation):
+        return (7, self.kept_until) if self.requests else None
 
     def cached_boxes(self, _frame):
         return None
@@ -102,10 +144,24 @@ class _DataStub:
         self.attached.append((str(ann_id), str(track_db_id)))
         return "linked"
 
-    # Les deux entrées d'écriture d'un intervalle restent branchées sur le
-    # stub, non pour être appelées mais pour prouver le contraire : depuis le
-    # retrait du cycle « Début / Fin et analyser », un suivi ne doit plus
-    # jamais écrire de TemporalEvent.
+    # Ce que lit `Fish.toggleFollow` (lot U) : les types de suivi, le poisson
+    # enregistré ouvert, et l'écriture d'une durée sans trajet neuf.
+    behaviorTypes = [{"key": "fuite", "label": "Fuite", "scope": "interval", "isActive": True}]
+    statusText = ""
+
+    def _fish_event_target(self):
+        return self.selectedAnnId
+
+    def hasFollowDuration(self, *_args):
+        return False
+
+    def saveFollowDuration(self, ann_id, key, start, end):
+        self.events.append((str(ann_id), key, start, end))
+        return True
+
+    # Les deux entrées d'écriture d'une durée sur la piste : le suivi typé du
+    # lot U écrit la sienne une seule fois, à la fin, par
+    # `completeAssistedBehavior`.
     def completeAssistedGrazing(self, external, db_id, start, end):
         self.events.append((external, db_id, start, end))
         return True
@@ -238,17 +294,21 @@ class ManualBoxEditingTest(unittest.TestCase):
         self.assertEqual(self.fish._last_boxes, original)
         self.assertEqual(self.fish._auto_box_edits, {})
 
-    def test_selected_box_honors_explicit_index_except_during_waiting_resume(self):
+    def test_selected_box_honors_explicit_index_with_no_waiting_exception(self):
+        # Lot U (DP2) : le mode « attente de reprise » a disparu, et avec lui
+        # l'exception qui gardait le cadre tracé : le cadre désigné est
+        # toujours celui de l'index choisi.
         self.fish.addManualBox(10, 20, 80, 90)
 
         self.fish.setSelectedFishIndex(0)
-        self.assertEqual(self.fish._selected_box()["x1"], 100.0)
+        self.assertEqual(self.fish._chosen_box()["x1"], 100.0)
         self.fish.setSelectedFishIndex(1)
-        self.assertEqual(self.fish._selected_box()["x1"], 10.0)
+        self.assertEqual(self.fish._chosen_box()["x1"], 10.0)
 
-        self.fish._set_assist(ASSIST_WAITING, "réencadrez")
+        self.fish._set_assist("running", "Suivi en cours…")
         self.fish.setSelectedFishIndex(0)
-        self.assertEqual(self.fish._selected_box()["x1"], 10.0)
+        self.assertEqual(self.fish._chosen_box()["x1"], 100.0)
+        self.assertFalse(self.fish.assistWaiting)
 
     def test_removal_updates_overlay_and_current_frame_storage(self):
         self.fish.addManualBox(10, 20, 80, 90)
@@ -263,7 +323,9 @@ class ManualBoxEditingTest(unittest.TestCase):
         self.assertEqual((remaining["x1"], remaining["y1"]), (120.0, 140.0))
         self.assertEqual(len(self.fish._manual_by_frame[7]), 1)
 
-    def test_resume_clicked_box_keeps_track_and_observation_despite_species(self):
+    def test_clicked_box_never_resumes_a_track_and_leaves_the_observation(self):
+        # R-PERTE (DP2) : plus aucun clic sur un cadre ne relance une piste,
+        # même avec un passage resté en mémoire ; rien d'autre ne bouge.
         self.fish.addManualBox(10, 20, 80, 90)
         tracker = _TrackerStub()
         data = _DataStub()
@@ -274,18 +336,15 @@ class ManualBoxEditingTest(unittest.TestCase):
         self.fish._assist_track_external_id = 7
         self.fish._graze_seed_ann_id = "ann-1"
         self.fish._last_boxes[0]["species_name"] = "Chromis viridis"
-        self.fish._set_assist(ASSIST_WAITING)
         with patch.object(data, "selectBoxIndex") as select:
-            self.assertTrue(self.fish.resumeAssistFromBox(0))
+            self.assertFalse(self.fish.resumeAssistFromBox(0))
         select.assert_not_called()
-        self.assertEqual(tracker.requests, [(self.fish._last_boxes[0], 7, 12, 7)])
+        self.assertEqual(tracker.requests, [])
         self.assertEqual(self.fish._graze_seed_ann_id, "ann-1")
         self.assertEqual(data.selectedAnnId, "ann-1")
-        self.assertEqual(self.fish._assist_corrections, 1)
-        self.assertEqual(self.fish.assistState, "running")
+        self.assertEqual(self.fish._assist_corrections, 0)
+        self.assertEqual(self.fish.assistState, "idle")
         self.assertEqual(len(self.fish._manual_boxes), 1)
-        self.assertFalse(self.fish.resumeAssistFromBox(0))
-        self.assertEqual(len(tracker.requests), 1)
 
     def test_resume_rejects_invalid_index_playback_busy_and_outside_range(self):
         self.fish._tracker = _TrackerStub()
@@ -306,15 +365,15 @@ class ManualBoxEditingTest(unittest.TestCase):
         self.assertEqual(self.fish._tracker.requests, [])
         self.assertEqual(self.fish._assist_corrections, 0)
 
-    def test_resume_accepts_an_existing_manual_box_by_index(self):
+    def test_existing_manual_box_by_index_never_resumes_a_track(self):
         self.fish.addManualBox(10, 20, 80, 90)
         self.fish.addManualBox(120, 140, 200, 220)
         self.fish._tracker = _TrackerStub()
         self.fish._assist_start = 3
         self.fish._assist_end = 12
-        self.fish._set_assist(ASSIST_WAITING)
-        self.assertTrue(self.fish.resumeAssistFromBox(1))
-        self.assertEqual(self.fish._tracker.requests[0][0]["x1"], 10.0)
+        self.assertFalse(self.fish.resumeAssistFromBox(1))
+        self.assertEqual(self.fish._tracker.requests, [])
+        self.assertEqual(self.fish.lastBoxCount, 3)
 
     def test_play_cancels_tracking_and_stale_detection(self):
         tracker = _TrackerStub()
@@ -497,44 +556,47 @@ class ManualBoxEditingTest(unittest.TestCase):
         load_overlays.assert_called_once_with("clip.mp4")
         load_intervals.assert_called_once_with("clip.mp4")
 
-    def test_track_follow_survives_a_loss_and_writes_no_interval(self):
-        self._check_track_follow_survives_loss(reuse_box=False)
+    def test_track_follow_loss_keeps_duration_and_safe_part_manual_box_resumes_nothing(self):
+        self._check_track_follow_loss(reuse_box=False)
 
-    def test_track_follow_reuses_detected_box_and_attaches_original_observation(self):
-        self._check_track_follow_survives_loss(reuse_box=True)
+    def test_track_follow_loss_keeps_duration_and_safe_part_clicked_box_resumes_nothing(self):
+        self._check_track_follow_loss(reuse_box=True)
 
-    def _check_track_follow_survives_loss(self, *, reuse_box):
-        """Le seul geste de suivi restant, décrochage compris.
+    def _check_track_follow_loss(self, *, reuse_box):
+        """Le seul geste de suivi (lot U, `toggleFollow`), poisson perdu compris.
 
-        Il remplace `test_grazing_begin_loss_rebox_resume_and_event`, qui
-        exerçait le cycle « Début / Fin et analyser » retiré. Ce que ce test
-        prouvait du SUIVI - amorce, perte, réencadrement, reprise sur le même
-        numéro logique, arrivée à Out - doit continuer d'être prouvé ; ce
-        qu'il prouvait de l'écriture d'un intervalle ne doit plus arriver.
+        Avant le lot U, la perte mettait le suivi en attente d'un cadre
+        retracé ou recliqué, et le suivi n'écrivait aucune durée. Règle
+        R-PERTE : le calcul s'arrête à la dernière image sûre, la piste
+        partielle rejoint la fiche du poisson, la durée bornée par la
+        personne est écrite une fois, entière ; ni un cadre tracé ni un cadre
+        cliqué ne relancent une piste.
         """
         tracker = _TrackerStub()
+        tracker.kept_until = 8
         data = _DataStub()
         self.fish._tracker = tracker
         self.fish.set_data_controller(data)
-        # Le suivi se rattache à une fiche : la bbox de l'overlay et la ligne
-        # du registre doivent désigner le même poisson, sinon le rattachement
-        # est refusé - c'est justement ce que garantit `_behavior_seed`.
+        # Le suivi part du cadre d'enregistrement du poisson, sur son image.
         self.fish.focusAnnotationBox(
             "ann-1", 7, 100.0, 100.0, 200.0, 200.0, "Poisson",
         )
         self.fish.setSelectedFishIndex(0)
 
-        self.fish.beginTrackFollow()
-        self.assertEqual(self.fish.grazingWorkflowState, "marked")
-        self.assertEqual(self.fish.grazingStartFrame, 7)
-        self.assertTrue(self.fish.trackFollowStartMarked)
-        self.assertTrue(self.fish.trackFollowActive)
+        # Le poisson n'a encore aucun trajet en base (aucune base ici).
+        extent = patch.object(FishController, "_fish_track_extent", staticmethod(lambda _ann: None))
+        extent.start()
+        self.addCleanup(extent.stop)
+        self.assertTrue(self.fish.toggleFollow("fuite"), self.fish.grazingWorkflowMessage)
+        self.assertEqual(self.fish.followState, "ouvert")
+        self.assertEqual((self.fish.followKey, self.fish.followAnnId), ("fuite", "ann-1"))
+        self.assertEqual(self.fish.followStartFrame, 7)
 
         self.measure.leftAbsFrame = 12
         self.measure.frameIndex = 12
-        self.fish.finishTrackFollow()
+        self.assertTrue(self.fish.toggleFollow("fuite"))
         self.assertEqual(tracker.requests[0][1:3], (7, 12))
-        self.assertTrue(self.fish.trackFollowActive)
+        self.assertEqual(self.fish.followState, "calcul")
         generation = self.fish._active_follow_generation
 
         self.fish._on_follow_progress(generation, 8, {
@@ -542,8 +604,19 @@ class ManualBoxEditingTest(unittest.TestCase):
             "track_id": 7, "cls_name": "fish", "conf": 0.9,
         })
         self.fish._on_follow_lost(generation, 9, "occlusion")
-        self.assertEqual(self.fish.grazingWorkflowState, "waiting")
-        self.assertTrue(self.fish.trackFollowActive)
+        # Plus d'attente : le passage est clos, la partie sûre et la durée gardées.
+        self.assertEqual(self.fish.followState, "")
+        self.assertEqual(self.fish.grazingWorkflowState, "warning")
+        self.assertFalse(self.fish.assistWaiting)
+        self.assertEqual(self.fish.assistState, "idle")
+        self.assertFalse(self.fish.busy)
+        self.assertEqual(data.attached, [("ann-1", "track-db-7")])
+        self.assertEqual(data.behavior_events, [(7, "track-db-7", 7, 12, "fuite", "Fuite")])
+        self.assertEqual(len(data.events), 1, "la durée n'est écrite qu'une fois")
+        self.assertIn("piste #7", self.fish.grazingWorkflowMessage)
+        self.assertIn("avant l'image 12", self.fish.grazingWorkflowMessage)
+
+        # Ni un cadre cliqué ni un cadre tracé ne relancent la piste.
         self.measure.leftAbsFrame = 9
         self.measure.frameIndex = 9
         if reuse_box:
@@ -552,30 +625,14 @@ class ManualBoxEditingTest(unittest.TestCase):
                 "track_id": 99, "cls_name": "fish", "conf": 0.66,
                 "species_name": "Chromis viridis",
             }]
-            self.assertTrue(self.fish.resumeAssistFromBox(0))
-            self.assertEqual(self.fish._manual_boxes, [])
+            self.assertFalse(self.fish.resumeAssistFromBox(0))
         else:
             self.fish.addManualBox(102, 101, 202, 201)
         self.app.processEvents()
-        self.assertGreaterEqual(len(tracker.requests), 2)
-        self.assertEqual(tracker.requests[-1][3], 7)
-        generation = self.fish._active_follow_generation
-
-        self.fish._follow_lost_frame = -1
-        self.fish._on_follow_progress(generation, 12, {
-            "x1": 110.0, "y1": 105.0, "x2": 210.0, "y2": 205.0,
-            "track_id": 7, "cls_name": "fish", "conf": 0.9,
-        })
-        self.fish._on_follow_finished(generation, 4, 12)
-
-        # La piste rejoint la fiche du poisson - et rien d'autre n'est écrit.
+        self.assertEqual(len(tracker.requests), 1)
+        self.assertEqual(self.fish.followState, "")
         self.assertEqual(data.attached, [("ann-1", "track-db-7")])
-        self.assertEqual(data.events, [])
-        self.assertEqual(data.behavior_events, [])
-        self.assertEqual(self.fish.grazingWorkflowState, "success")
-        self.assertIn("piste #7", self.fish.grazingWorkflowMessage)
-        self.assertFalse(self.fish.trackFollowActive)
-        self.assertFalse(self.fish.trackFollowStartMarked)
+        self.assertEqual(len(data.events), 1)
 
     def test_detection_rejects_old_frame_and_relaunches_current_exactly_once(self):
         class _DetectStub(QObject):
@@ -592,6 +649,14 @@ class ManualBoxEditingTest(unittest.TestCase):
 
             def start(self):
                 pass
+
+            # Inscrit comme tout fil de modèle (`model_threads.keep`) : ce
+            # faux fil ne tourne jamais, le registre le voit fini.
+            def isFinished(self):
+                return True
+
+            def isRunning(self):
+                return False
 
         self.measure.leftVideo = "clip.mp4"
         self.measure.frameIndex = 10
@@ -655,7 +720,7 @@ class ManualBoxEditingTest(unittest.TestCase):
             release.wait(2.0)
             return [dict(box)]
 
-        worker._process = blocked_process
+        _stub_follow(worker, blocked_process)
         old_generation = worker.request_follow(box, 1, 1)
         old_command = worker._queue.get_nowait()
         old_thread = threading.Thread(target=worker._dispatch, args=(old_command,))
@@ -670,9 +735,9 @@ class ManualBoxEditingTest(unittest.TestCase):
         self.assertEqual(progress, [])
         self.assertEqual(finished, [])
 
-        worker._process = (
+        _stub_follow(worker, (
             lambda _frame, *, persist=False, generation=0: [dict(box)]
-        )
+        ))
         worker._dispatch(worker._queue.get_nowait())
         self.assertEqual([item[0] for item in progress], [new_generation])
         self.assertEqual([item[0] for item in finished], [new_generation])
@@ -698,7 +763,7 @@ class ManualBoxEditingTest(unittest.TestCase):
             release.wait(2.0)
             return [dict(box)]
 
-        worker._process = blocked_process
+        _stub_follow(worker, blocked_process)
         generation_a = worker.request_follow(box, 1, 2)
         command_a = worker._queue.get_nowait()
         running = threading.Thread(target=worker._dispatch, args=(command_a,))
@@ -849,9 +914,11 @@ class ManualBoxEditingTest(unittest.TestCase):
                 (generation, frames, last)
             )
         )
-        worker._process = lambda _frame, *, persist=False, generation=0: []
+        _stub_follow(worker, lambda _frame, *, persist=False, generation=0: [])
         box = {"x1": 0.0, "y1": 0.0, "x2": 10.0, "y2": 10.0, "track_id": 7}
-        generation = worker.request_follow(box, 1, 1)
+        # L'image 1 porte le cadre posé (image clé, jamais « perdue ») : la
+        # perte se joue sur l'image 2.
+        generation = worker.request_follow(box, 1, 2)
         worker._dispatch(worker._queue.get_nowait())
 
         self.assertEqual(len(lost), 1)
@@ -866,12 +933,13 @@ class ManualBoxEditingTest(unittest.TestCase):
         finished = []
         worker.followLost.connect(lambda *args: lost.append(args))
         worker.followFinished.connect(lambda *args: finished.append(args))
-        worker._process = lambda _frame, *, persist=False, generation=0: []
+        _stub_follow(worker, lambda _frame, *, persist=False, generation=0: [])
         worker._flush_pending = lambda generation=None: (_ for _ in ()).throw(
             RuntimeError("flush impossible")
         )
         box = {"x1": 0.0, "y1": 0.0, "x2": 10.0, "y2": 10.0, "track_id": 7}
-        worker.request_follow(box, 1, 1)
+        # Image 1 = cadre posé ; la perte se joue sur l'image 2.
+        worker.request_follow(box, 1, 2)
         with self.assertRaisesRegex(RuntimeError, "flush impossible"):
             worker._dispatch(worker._queue.get_nowait())
         self.assertEqual(lost, [])
@@ -910,6 +978,9 @@ class ManualBoxEditingTest(unittest.TestCase):
         self.assertFalse(self.fish.busy)
         self.assertEqual(self.fish._active_follow_generation, -1)
 
+        # Poisson perdu pendant le calcul d'un suivi (R-PERTE) : le passage
+        # se clôt, plus d'attente de reprise.
+        self.fish._graze_state = "tracking"
         self.fish._assist_state = "running"
         self.fish._assist_end = 20
         self.fish._active_follow_generation = 13
@@ -917,7 +988,8 @@ class ManualBoxEditingTest(unittest.TestCase):
         self.fish._following = True
         self.fish._set_busy(True)
         self.fish._on_follow_lost(13, 10, "perdu")
-        self.assertEqual(self.fish.assistState, "waiting")
+        self.assertEqual(self.fish.assistState, "idle")
+        self.assertEqual(self.fish.followState, "")
         self.assertFalse(self.fish.following)
         self.assertFalse(self.fish.busy)
 
@@ -935,7 +1007,7 @@ class ManualBoxEditingTest(unittest.TestCase):
             worker.failed.emit(generation, "échec génération 1")
             return None
 
-        worker._process = blocked_failure
+        _stub_follow(worker, blocked_failure)
         worker.failed.connect(self.fish._on_track_failed)
         old_generation = worker.request_follow(box, 1, 1)
         old_command = worker._queue.get_nowait()
@@ -1027,6 +1099,7 @@ class ManualBoxEditingTest(unittest.TestCase):
             "cx": 0.25, "cy": 0.25, "track_id": 7,
         }
         worker._process = lambda _frame, *, persist=False, generation=0: [dict(box)]
+        _stub_follow(worker, worker._process)
         self.fish._active_worker_generation = generation
         self.fish._active_persistence_generation = generation
         self.fish._set_busy(True)

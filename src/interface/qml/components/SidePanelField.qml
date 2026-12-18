@@ -71,11 +71,13 @@ ColumnLayout {
                 Layout.preferredWidth: 28
                 Layout.fillHeight: true
 
-                Text {
+                SessionBar.Glyph {
                     anchors.centerIn: parent
-                    text: "▾"
-                    font.pixelSize: 9
-                    color: menuMa.containsMouse && root.fieldEnabled ? Theme.text : Theme.textDim
+                    width: Theme.sz(14)
+                    height: width
+                    rotation: 90
+                    name: "chevronRight"
+                    tint: menuMa.containsMouse && root.fieldEnabled ? Theme.text : Theme.textDim
                 }
 
                 MouseArea {

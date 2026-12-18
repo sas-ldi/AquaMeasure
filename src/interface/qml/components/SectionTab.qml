@@ -3,28 +3,27 @@ import QtQuick.Layouts
 import AquaMeasure
 
 // Onglet de navigation principale (barre horizontale).
-// Propriétés : text, done (pastille ✓), active.
-// Largeur fixe (réserve le gras + pastille) - l'indicateur bleu est géré par le parent.
+// Propriétés : text, active. Largeur fixe (réserve le gras) ; le trait bleu
+// de l'onglet actif est géré par le parent.
 Item {
     id: root
     property string text: ""
-    property bool   done:   false
     property bool   active: false
 
     signal clicked()
 
-    readonly property int badgeSlot: 16
-    readonly property int hPad: Theme.s6
+    // Sous 1600 px la barre unique porte aussi la session : retrait serré.
+    readonly property int hPad: Theme.windowWidth >= Theme.scaleBaseWidth ? Theme.sz(Theme.s4) : Theme.s3
 
     TextMetrics {
         id: tmBold
         font.family: Theme.fontFamily
-        font.pixelSize: Theme.fzBase
+        font.pixelSize: Theme.fzTab
         font.weight: Font.DemiBold
         text: root.text
     }
 
-    implicitWidth: tmBold.width + Theme.s2 + badgeSlot + hPad * 2
+    implicitWidth: tmBold.width + hPad * 2
     implicitHeight: Theme.tabBarH
     width: implicitWidth
 
@@ -34,50 +33,31 @@ Item {
 
     RowLayout {
         id: row
-        anchors.centerIn: parent
+        anchors.left: parent.left
+        anchors.leftMargin: root.hPad
+        anchors.verticalCenter: parent.verticalCenter
         spacing: Theme.s2
 
         Text {
             id: label
+            objectName: "mainTabLabel"
+            Layout.preferredWidth: tmBold.width
             text: root.text
             font.family: Theme.fontFamily
-            font.pixelSize: Theme.fzBase
-            font.weight: root.active ? Font.DemiBold : Font.Normal
-            color: root.active ? Theme.text : Theme.textMuted
+            font.pixelSize: Theme.fzTab
+            font.weight: root.active ? Font.DemiBold : Font.Medium
+            color: root.active ? Theme.text : (tabMa.containsMouse ? Theme.text : Theme.textMuted)
 
             Behavior on color {
                 ColorAnimation { duration: Theme.motionFast; easing: Theme.easeOut }
             }
         }
-
-        // emplacement fixe pour la pastille « terminé »
-        Item {
-            width: root.badgeSlot
-            height: root.badgeSlot
-
-            Rectangle {
-                visible: root.done && !root.active
-                anchors.centerIn: parent
-                width: root.badgeSlot
-                height: root.badgeSlot
-                radius: root.badgeSlot / 2
-                color: Theme.okSoft
-                border.color: Theme.ok
-                border.width: 1
-
-                Text {
-                    anchors.centerIn: parent
-                    text: "✓"
-                    font.pixelSize: 8
-                    font.weight: Font.Bold
-                    color: Theme.ok
-                }
-            }
-        }
     }
 
     MouseArea {
+        id: tabMa
         anchors.fill: parent
+        hoverEnabled: true
         cursorShape: Qt.PointingHandCursor
         onClicked: root.clicked()
     }

@@ -69,7 +69,7 @@ class MeasureCalibrationReloadTest(unittest.TestCase):
         self._write_calibration(0.5418)
         self.measure.loadCalibration()
         summary = self.measure.calibrationSummary
-        self.assertIn("RMSE 0.54 px", summary)
+        self.assertIn("Erreur de calibration : 0,54 px", summary)
         self.assertIn("calcul local", summary)
         self.assertRegex(summary, r"\d{2}/\d{2}/\d{4}")
 
@@ -91,7 +91,7 @@ class MeasureCalibrationReloadTest(unittest.TestCase):
     def test_une_deuxieme_calibration_est_bien_rechargee(self):
         self._write_calibration(0.90)
         self.measure.loadCalibration()
-        self.assertIn("RMSE 0.90 px", self.measure.calibrationSummary)
+        self.assertIn("Erreur de calibration : 0,90 px", self.measure.calibrationSummary)
 
         # Paire deja ouverte : c'est le cas ou l'ancien code ne rechargeait rien.
         self.measure._frame_count = 600
@@ -103,7 +103,7 @@ class MeasureCalibrationReloadTest(unittest.TestCase):
         self.ctrl.currentPage = PAGE_CALIB
         self.ctrl.currentPage = PAGE_MEASURE
         self.assertIn(
-            "RMSE 0.31 px", self.measure.calibrationSummary,
+            "Erreur de calibration : 0,31 px", self.measure.calibrationSummary,
             "l'onglet Mesure utilise encore l'ancienne calibration",
         )
 
@@ -117,7 +117,7 @@ class MeasureCalibrationReloadTest(unittest.TestCase):
         text = self.measure.logs.fullText
         self.assertIn("Calibration chargee", text)
         self.assertIn("dossier :", text)
-        self.assertIn("RMSE 0.54 px", text)
+        self.assertIn("Erreur de calibration : 0,54 px", text)
 
 
 if __name__ == "__main__":

@@ -3,10 +3,12 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import AquaMeasure
 
-// Une ligne de la section « Détail » de la page Paramètres : un emplacement,
-// son chemin réel, ce qu'on en sait (taille, date, nombre), un (i) qui
-// explique ce qu'il contient et ce qu'on perd s'il disparaît, et un bouton
-// pour l'ouvrir dans l'explorateur de fichiers.
+// Une ligne de la section « Espace utilisé » des Préférences : un
+// emplacement, ce qu'on en sait (taille, date, nombre), un (i) qui explique
+// ce qu'il contient et ce qu'on perd s'il disparaît, et un bouton pour
+// l'ouvrir dans l'explorateur de fichiers (c'est lui qui dit où il est).
+//
+// Deux lignes : le nom et le bouton, puis les faits, qui se replient.
 Rectangle {
     id: root
 
@@ -24,57 +26,49 @@ Rectangle {
     border.color: root.warn ? Theme.warn : Theme.border
     border.width: 1
 
-    RowLayout {
+    ColumnLayout {
         id: layout
         anchors.fill: parent
         anchors.margins: Theme.s3
-        spacing: Theme.s3
+        spacing: Theme.s1
 
-        ColumnLayout {
+        RowLayout {
             Layout.fillWidth: true
-            spacing: Theme.s1
+            spacing: Theme.s2
 
-            RowLayout {
-                Layout.fillWidth: true
-                spacing: Theme.s2
-
-                AppLabel {
-                    text: root.label
-                    font.weight: Font.DemiBold
-                }
-                InfoDot {
-                    diameter: 14
-                    text: root.info
-                }
-                Item { Layout.fillWidth: true }
-                AppLabel {
-                    text: root.details
-                    color: root.warn ? Theme.warn : Theme.textMuted
-                    font.pixelSize: Theme.fzXs
-                }
+            AppLabel {
+                objectName: "storageRowLabel"
+                Layout.minimumWidth: 0
+                text: root.label
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
             }
-
-            // Le chemin réel, en entier et sélectionnable : c'est la réponse à
-            // « où c'est enregistré ? », on ne la tronque pas.
-            TextEdit {
-                Layout.fillWidth: true
-                text: root.path
-                readOnly: true
-                selectByMouse: true
-                wrapMode: Text.WrapAnywhere
-                color: Theme.textDim
-                font.family: Theme.monoFamily
-                font.pixelSize: Theme.fzXs
+            InfoDot {
+                diameter: 14
+                text: root.info
+            }
+            Item { Layout.fillWidth: true }
+            GhostButton {
+                objectName: "storageRowOpen"
+                Layout.minimumWidth: implicitWidth
+                small: true
+                text: qsTr("Ouvrir le dossier")
+                requires: root.path.length > 0
+                disabledReason: qsTr("Aucun emplacement à ouvrir.")
+                tooltipText: qsTr("Ouvre cet emplacement dans l'explorateur de fichiers de Windows.")
+                onClicked: Storage.openPath(root.path)
             }
         }
 
-        GhostButton {
-            small: true
-            text: qsTr("Ouvrir le dossier")
-            requires: root.path.length > 0
-            disabledReason: qsTr("Aucun emplacement à ouvrir.")
-            tooltipText: qsTr("Ouvre cet emplacement dans l'explorateur de fichiers de Windows.")
-            onClicked: Storage.openPath(root.path)
+        AppLabel {
+            objectName: "storageRowDetails"
+            Layout.fillWidth: true
+            Layout.minimumWidth: 0
+            visible: root.details.length > 0
+            text: root.details
+            color: root.warn ? Theme.warn : Theme.textMuted
+            font.pixelSize: Theme.fzXs
+            wrapMode: Text.WordWrap
         }
     }
 }

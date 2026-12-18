@@ -16,8 +16,8 @@ Popup {
     focus: true
     closePolicy: Popup.CloseOnEscape
     padding: Theme.spaceLg
-    width: Math.min(760, Overlay.overlay ? Overlay.overlay.width - Theme.spaceXl * 2 : 760)
-    height: Overlay.overlay ? Overlay.overlay.height * 0.86 : 720
+    width: Theme.dialogWidth(760, parent ? parent.width : 0)
+    height: Math.round(parent ? parent.height * Theme.dialogMaxHeightRatio : 720)
 
     onAboutToShow: {
         const o = Overlay.overlay
@@ -64,8 +64,8 @@ Popup {
                     font.weight: Font.DemiBold
                 }
                 AppLabel {
-                    text: qsTr("%1 modèle(s) prêt(s) sur %2 - actif : %3")
-                        .arg(Detectors.installedCount)
+                    text: qsTr("%1 sur %2 · actif : %3")
+                        .arg(Theme.plural(Detectors.installedCount, qsTr("modèle prêt"), qsTr("modèles prêts")))
                         .arg(Detectors.models.length)
                         .arg(Detectors.activeLabel)
                     font.pixelSize: Theme.fzXs
@@ -166,7 +166,7 @@ Popup {
 
             AppLabel {
                 Layout.fillWidth: true
-                text: qsTr("Exécute tous les modèles installés sur la frame gauche courante et compare leurs résultats. Mettez la vidéo en pause sur une image représentative.")
+                text: qsTr("Exécute tous les modèles installés sur l'image gauche affichée et compare leurs résultats. Mettez la vidéo en pause sur une image représentative.")
                 font.pixelSize: Theme.fzXs
                 color: Theme.textMuted
                 wrapMode: Text.WordWrap
@@ -301,7 +301,11 @@ Popup {
                                     small: true
                                     text: qsTr("Utiliser")
                                     enabled: modelData.id !== Detectors.activeId && !modelData.error
-                                    onClicked: Detectors.setActive(modelData.id)
+                                    onClicked: {
+                                        Detectors.setActive(modelData.id)
+                                        if (Detectors.activeId === modelData.id)
+                                            Settings.reportSaved()
+                                    }
                                 }
                             }
                         }
@@ -483,17 +487,24 @@ Popup {
                             // Hugging Face ne s'installent pas avec pip. Les
                             // melanger affichait un « pip install » sans rien
                             // derriere sur la ligne de SAM 3.
+                            // Mots de terrain à l'écran ; la commande exacte
+                            // reste au survol, pour l'expert (P13).
                             AppLabel {
+                                id: missingPackagesLabel
                                 readonly property var pipPackages:
                                     modelData.missingRequirements.filter(function(r) {
                                         return r.indexOf("python") !== 0
                                             && r !== "huggingface-login"
                                     })
                                 visible: !modelData.installed && pipPackages.length > 0
-                                text: "pip install " + pipPackages.join(" ")
-                                font.family: Theme.monoFamily
+                                text: qsTr("Composants à installer sur ce PC : %1").arg(pipPackages.join(", "))
                                 font.pixelSize: Theme.fzXs
                                 color: Theme.warn
+                                HoverHandler { id: missingPackagesHover }
+                                ToolTip.visible: missingPackagesHover.hovered
+                                ToolTip.delay: 400
+                                ToolTip.text: qsTr("Commande d'installation : pip install %1")
+                                    .arg(missingPackagesLabel.pipPackages.join(" "))
                             }
                             AppLabel {
                                 visible: !modelData.installed

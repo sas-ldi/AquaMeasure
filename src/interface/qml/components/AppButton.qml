@@ -20,7 +20,7 @@ Button {
 
     ToolTip.delay: 400
     ToolTip.visible: control.hovered && ToolTip.text.length > 0
-    ToolTip.text: control.tooltipText
+    ToolTip.text: Theme.tipFor(control.text, control.tooltipText)
 
     Layout.maximumWidth: fill ? Theme.buttonMaxWidth : -1
     Layout.fillWidth: fill
@@ -29,7 +29,7 @@ Button {
     implicitWidth: Math.min(
         implicitContentWidth + leftPadding + rightPadding,
         Theme.buttonMaxWidth)
-    implicitHeight: 40
+    implicitHeight: Theme.sz(40)
     leftPadding:  Theme.spaceLg
     rightPadding: Theme.spaceLg
     topPadding:   Theme.spaceSm

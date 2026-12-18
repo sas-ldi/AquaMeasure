@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import main as app_main  # noqa: E402
 
 WARNINGS: list[str] = []
+FAILURES: list[str] = []
 
 
 def main() -> int:
@@ -153,31 +154,62 @@ def main() -> int:
         data.subTab = 3
 
     def report_coco_without_pro():
-        """COCO reste une action terrain ; les autres outils gardent leur garde Pro."""
+        """COCO reste une action terrain : le Mode Pro ne garde pas l'export.
+
+        L'ancien bouton « Export COCO » a été fondu dans l'export de session
+        (un seul bouton, format choisi dans « exportChoice_coco ») : le Mode
+        Pro ne doit changer ni son état ni sa raison.
+        """
         from PySide6.QtCore import QObject
 
+        # L'export vit dans l'onglet de la session (SessionDataTab, onglet 0).
+        app_ctrl.currentPage = 5
+        app_ctrl.data().subTab = 0
+        app.processEvents()
+
+        def find(name):
+            # Arbre visuel : les pages chargées par Loader n'ont pas toujours
+            # la fenêtre pour parent QObject.
+            stack = [window.contentItem()]
+            while stack:
+                item = stack.pop()
+                if item.objectName() == name:
+                    return item
+                stack.extend(item.childItems())
+            return window.findChild(QObject, name)
+
+        button = find("sessionExportButton")
+        choice = find("exportChoice_coco")
+        if button is None or choice is None:
+            raise RuntimeError("Export de session ou choix COCO introuvable")
+        seen = {}
+        for pro in (False, True):
+            app_ctrl.settings().proMode = pro
+            app.processEvents()
+            seen[pro] = (bool(button.property("actionable")),
+                         str(button.property("disabledReason") or ""))
         app_ctrl.settings().proMode = False
-        app_ctrl.data().subTab = 3
-        button = window.findChild(QObject, "cocoExportButton")
-        if button is None:
-            raise RuntimeError("Bouton Export COCO introuvable")
-        actionable = bool(button.property("actionable"))
         print(
-            f"    proMode={app_ctrl.settings().proMode} · "
-            f"Export COCO actionable={actionable}",
+            f"    export de session (COCO possible) : hors Mode Pro {seen[False]} · "
+            f"Mode Pro {seen[True]}",
             flush=True,
         )
-        if not actionable:
-            raise RuntimeError("Export COCO doit être utilisable hors Mode Pro")
+        if seen[False] != seen[True]:
+            raise RuntimeError("Le Mode Pro ne doit pas garder l'export COCO")
 
     def report_measure_export_guide():
-        expected = "Données & IA > Exports > Export COCO"
-        source = (qml_root / "components" / "MeasureRegistryPanel.qml").read_text(
-            encoding="utf-8",
-        )
-        if expected not in source:
-            raise RuntimeError(f"Guide Mesure incorrect : {expected!r} absent")
-        print(f"    guide Mesure : {expected}", flush=True)
+        """Depuis Mesure, les exports sont dans l'onglet « Données » (page 5).
+
+        Lot S : le registre de Mesure ne porte plus de lien « Ouvrir les
+        données » ; l'onglet du haut est le seul chemin, et la page est
+        l'écran d'export (un bouton).
+        """
+        main = (qml_root / "Main.qml").read_text(encoding="utf-8")
+        tab = '[qsTr("Données"), 5]'
+        export = (qml_root / "pages" / "data" / "DataExportTab.qml").read_text(encoding="utf-8")
+        if tab not in main or 'objectName: "sessionExportButton"' not in export:
+            raise RuntimeError("Onglet « Données » ou bouton d'export absent")
+        print("    exports depuis Mesure : onglet « Données » (page 5), un bouton d'export", flush=True)
 
     def report_storage():
         """Page Parametres : les chemins affiches sont ceux reellement utilises."""
@@ -227,14 +259,24 @@ def main() -> int:
             app.quit()
             return
         print(f"--- {title} ---", flush=True)
-        action()
+        try:
+            action()
+        except Exception as exc:  # une étape cassée ne bloque pas les suivantes
+            FAILURES.append(f"{title} : {exc}")
+            print(f"    [!] {exc}", flush=True)
         QTimer.singleShot(12000 if title == "focus registre" else 2500, next_step)
 
     QTimer.singleShot(800, next_step)
     app.exec()
 
+    if FAILURES:
+        print(f"\n{len(FAILURES)} étape(s) en échec :")
+        for line in FAILURES:
+            print(f"    {line}")
     if WARNINGS:
         print(f"\n{len(WARNINGS)} warning(s) QML")
+        return 1
+    if FAILURES:
         return 1
     print("\nAucun warning QML")
     return 0

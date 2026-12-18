@@ -28,7 +28,10 @@ class RfDetrBackend(DetectorBackend):
     def load(self) -> None:
         import rfdetr
 
-        variant = str(self.spec.options.get("variant", "")).capitalize()
+        # RF-DETR choisit seul son appareil ; on borne au moins les fils
+        # PyTorch quand ce sera le processeur.
+        self._pick_device()
+        variant =str(self.spec.options.get("variant", "")).capitalize()
         candidates = [variant] if variant in _VARIANTS else list(_VARIANTS)
 
         errors: list[str] = []

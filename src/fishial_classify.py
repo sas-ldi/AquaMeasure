@@ -19,23 +19,204 @@ _engine = None
 _engine_lock = threading.Lock()
 _model_dir: str | None = None
 _input_size: tuple[int, int] = (154, 434)
+# Appareil réellement retenu au chargement (« cuda » ou « cpu »), vide tant
+# que le modèle n'est pas chargé : l'écran dit ce qui tourne, pas ce qui
+# pourrait tourner.
+_device: str = ""
+
+
+_MODEL_NAMES = (
+    "fishial_classification_v0.10.2",
+    "fishial_classification_v0.10",
+)
+# Paquets que le moteur Fishial livré (`inference.py`) importe en plus de
+# torch. Leur absence faisait dire « non installé » alors que le modèle
+# était là : on la nomme, avec la commande qui la règle.
+_ENGINE_PACKAGES = (
+    ("torch", "torch"),
+    ("albumentations", "albumentations==2.0.8"),
+    ("PIL", "Pillow"),
+)
+EXTRACTED_MARKER = ".extracted"
+# Même texte que `FISHIAL_ABSENT_REASON` de fish_controller, qui compare la
+# raison reçue à cette phrase pour dire « absent » plutôt que « erreur ».
+ABSENT_REASON = "modèle d'espèces non installé (voir le guide des modèles)"
+# Journal des préparations du modèle (extraction de l'archive livrée), aussi
+# écrit sur la sortie d'erreur : `messages()` le rend à qui veut l'afficher
+# (console de l'application) et aux tests.
+_messages: list[str] = []
 
 
 def _models_root() -> Path:
+    """Dossier des modèles : celui que les détecteurs lisent aussi.
+
+    `AQUAMEASURE_MODELS_DIR` (fish_detectors.store.ENV_MODELS_DIR) prime
+    quand il porte le modèle Fishial ou son archive : sans cela, une copie
+    du dépôt sans poids voyait la détection et pas les espèces (recette du
+    30/11/2026, worktree)."""
+    import os
+
+    from fish_detectors.store import ENV_MODELS_DIR
+
+    override = os.environ.get(ENV_MODELS_DIR, "").strip()
+    if override:
+        root = Path(override).expanduser()
+        if any((root / name).is_dir() or (root / f"{name}.zip").is_file() for name in _MODEL_NAMES):
+            return root
     return _APP_ROOT / "annotations" / "models"
 
 
 def default_model_dir() -> Path:
-    for name in (
-        "fishial_classification_v0.10.2",
-        "fishial_classification_v0.10",
-    ):
+    for name in _MODEL_NAMES:
         p = _models_root() / name
         if (p / "model.pt").is_file():
             return p
         if p.is_dir() and any(p.rglob("model.pt")):
             return next(p.rglob("model.pt")).parent
-    return _models_root() / "fishial_classification_v0.10.2"
+    return _models_root() / _MODEL_NAMES[0]
+
+
+def archive_path() -> Path | None:
+    """Archive livrée du modèle (« fishial_classification_v0.10.2.zip »).
+
+    Le téléchargement (`annotations/scripts/download_fishial.py`) dépose
+    l'archive puis l'extrait à côté. Si l'extraction n'a pas eu lieu, ou si le
+    dossier a été vidé, l'archive reste : le modèle est alors « à préparer »,
+    pas « non installé ».
+    """
+    for name in _MODEL_NAMES:
+        p = _models_root() / f"{name}.zip"
+        if p.is_file():
+            return p
+    return None
+
+
+def messages() -> list[str]:
+    return list(_messages)
+
+
+def _note(message: str) -> None:
+    _messages.append(message)
+    print(f"[Fishial] {message}", file=sys.stderr, flush=True)
+
+
+def missing_packages() -> list[str]:
+    """Paquets du moteur absents, en spécification pip (« albumentations==2.0.8 »)."""
+    return [
+        requirement for module, requirement in _ENGINE_PACKAGES
+        if importlib.util.find_spec(module) is None
+    ]
+
+
+def extract_archive(archive: Path, target: Path) -> Path:
+    """Extrait l'archive livrée dans `target`, sans rien supprimer d'autre.
+
+    Garde-fous : les entrées `__MACOSX/` (métadonnées d'un Mac) sont ignorées,
+    une entrée qui sortirait du dossier cible est refusée, et l'extraction se
+    fait d'abord dans un dossier voisin, renommé seulement une fois complet :
+    une coupure en plein milieu ne laisse jamais un `model.pt` tronqué que
+    l'application prendrait pour bon.
+    """
+    import shutil
+    import zipfile
+
+    target = Path(target)
+    staging = target.with_name(target.name + ".extraction")
+    if staging.exists():
+        shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(parents=True)
+    root = staging.resolve()
+    try:
+        with zipfile.ZipFile(archive, "r") as zf:
+            for info in zf.infolist():
+                name = info.filename
+                if name.startswith("__MACOSX/") or info.is_dir():
+                    continue
+                dest = (staging / name).resolve()
+                if root not in dest.parents:
+                    raise ValueError(f"Entrée d'archive hors du dossier du modèle : {name}")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info) as src, dest.open("wb") as out:
+                    shutil.copyfileobj(src, out, 1 << 20)
+        if not any(staging.rglob("model.pt")):
+            raise FileNotFoundError(f"Aucun model.pt dans l'archive {archive}")
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    (staging / EXTRACTED_MARKER).write_text(archive.name, encoding="utf-8")
+    target.mkdir(parents=True, exist_ok=True)
+    # Le dossier cible existe souvent déjà, vide (dossier créé puis jamais
+    # rempli) : on y déplace chaque fichier plutôt que de le remplacer.
+    for item in staging.iterdir():
+        dest = target / item.name
+        if dest.exists():
+            continue
+        item.replace(dest)
+    shutil.rmtree(staging, ignore_errors=True)
+    return target
+
+
+def ensure_model_files() -> Path:
+    """Dossier du modèle, prêt à charger ; extrait l'archive livrée si besoin."""
+    model_dir = default_model_dir()
+    if (model_dir / "model.pt").is_file():
+        return model_dir
+    archive = archive_path()
+    if archive is None:
+        raise FileNotFoundError(
+            f"model.pt introuvable dans {model_dir}. "
+            "Téléchargez le pack de classification Fishial selon le guide des modèles."
+        )
+    size_mo = archive.stat().st_size // (1024 * 1024)
+    target = archive.with_suffix("")
+    _note(
+        f"Préparation du modèle d'espèces : extraction de {archive.name} "
+        f"({size_mo} Mo) vers {target}, une seule fois."
+    )
+    extract_archive(archive, target)
+    _note("Modèle d'espèces extrait.")
+    return default_model_dir()
+
+
+def unavailable_reason() -> str:
+    """Pourquoi Fishial ne peut pas proposer d'espèce, vide s'il le peut."""
+    packages = missing_packages()
+    if packages:
+        return "Composants à installer sur ce PC : " + ", ".join(packages)
+    if (default_model_dir() / "model.pt").is_file() or archive_path() is not None:
+        return ""
+    return ABSENT_REASON
+
+
+def model_version() -> str:
+    """« v0.10.2 », lu dans le nom du dossier du modèle, vide s'il manque."""
+    name = default_model_dir().name
+    marker = "_v"
+    if marker in name:
+        return "v" + name.rsplit(marker, 1)[1]
+    return ""
+
+
+def engine_device() -> str:
+    """« cuda » ou « cpu » une fois le modèle chargé, sinon vide."""
+    return _device
+
+
+def status() -> dict[str, Any]:
+    """État du modèle d'espèces, sans le charger ni importer torch."""
+    present = (default_model_dir() / "model.pt").is_file()
+    archive = archive_path()
+    return {
+        "present": present,
+        # Modèle livré en archive, pas encore extrait : il le sera au premier
+        # usage (voir ensure_model_files), il n'est donc pas « absent ».
+        "archive": bool(archive) and not present,
+        "loaded": _engine is not None,
+        "version": model_version() if (present or archive) else "",
+        "device": _device,
+        "reason": unavailable_reason(),
+        "missingPackages": missing_packages(),
+    }
 
 
 def _labels_path() -> Path:
@@ -44,12 +225,13 @@ def _labels_path() -> Path:
 
 
 def is_available() -> bool:
-    try:
-        import torch  # noqa: F401
-    except ImportError:
-        return False
-    d = default_model_dir()
-    return (d / "model.pt").is_file()
+    """Vrai quand le modèle est sur ce PC, extrait ou encore en archive.
+
+    Un composant manquant (torch, albumentations) ne rend plus le modèle
+    « non installé » : le chargement échoue alors en nommant ce qui manque
+    (`unavailable_reason`), et l'écran le dit au lieu de se taire.
+    """
+    return (default_model_dir() / "model.pt").is_file() or archive_path() is not None
 
 
 def _load_inference_module(model_dir: Path):
@@ -85,6 +267,14 @@ def _pick_device() -> str:
             return "cuda"
     except ImportError:
         pass
+    # Poste sans carte graphique : même réglage des fils que les détecteurs,
+    # sans quoi Fishial passe de 1 s à 8 s par vignette sur un PC occupé.
+    try:
+        from fish_detectors.cpu import configure_torch_for_cpu
+
+        configure_torch_for_cpu()
+    except ImportError:
+        pass
     return "cpu"
 
 
@@ -95,18 +285,17 @@ def _get_engine():
 
 
 def _load_engine():
-    global _engine, _model_dir, _input_size
+    global _engine, _model_dir, _input_size, _device
     model_dir = default_model_dir()
     key = str(model_dir.resolve())
     if _engine is not None and _model_dir == key:
         return _engine
 
+    if missing_packages():
+        raise RuntimeError(unavailable_reason())
+    model_dir = ensure_model_files()
+    key = str(model_dir.resolve())
     bundle = model_dir / "model.pt"
-    if not bundle.is_file():
-        raise FileNotFoundError(
-            f"model.pt introuvable dans {model_dir}. "
-            "Téléchargez le pack de classification Fishial selon le guide des modèles."
-        )
 
     fishial_inf = _load_inference_module(model_dir)
     device = _pick_device()
@@ -117,6 +306,7 @@ def _load_engine():
         device=device,
     )
     _model_dir = key
+    _device = device
     return _engine
 
 

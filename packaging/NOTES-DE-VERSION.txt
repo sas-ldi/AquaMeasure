@@ -1,5 +1,36 @@
 AQUAMEASURE - NOTES DE VERSION
 
+2026.12.18
+----------
+Retours de l'essai sur les vidéos de Madagascar (décembre).
+
+Mesure
+- Nouvelle page Mesure : deux vues, fiche du poisson en sections, registre
+  en grille (tri, double-clic, Tab, Suppr, Ctrl+C vers Excel, clic droit).
+- Deux gestes de comportement : M marque un instant, B lance et arrête un
+  suivi (une durée est un suivi). Plusieurs broutages par poisson.
+- Lecture et pause au même cadrage ; Espace sur les deux vues.
+- Cadre de droite cherché sur toute la largeur de l'image.
+- Suppression d'un poisson avec Annuler ; Ctrl+Z / Ctrl+Y dans Mesure.
+- Recherche d'espèce sur trois rangs (espèce, genre, famille), noms
+  français d'abord ; famille et genre affichés d'eux-mêmes.
+- Icônes des comportements : couleur et pictogramme, ou image déposée.
+
+Synchronisation et calibration
+- Flash trouvé sans encadrer la lampe, au début ou à la fin de la vidéo.
+- Lecteur de synchronisation à l'image exacte.
+- Préréglages Rapide (par défaut) et Complet ; compteurs de mire par caméra
+  et temps passé pendant l'analyse ; écartement réglé sur la page.
+
+Sessions et application
+- Prises nommées par l'heure de leur vidéo, renommables, flèches et menu
+  quand elles sont nombreuses.
+- Poignées de redimensionnement partout, tailles retenues.
+- Écran de démarrage, écran d'ouverture d'une prise, réponse au clic.
+- Glisser-déposer de vidéos sur la fenêtre ; Exporter vers… avec classeur
+  Excel joint aux CSV.
+- Question avant de fermer avec un poisson non enregistré.
+
 2026.09.24
 ----------
 Retours de la première sortie en mer.

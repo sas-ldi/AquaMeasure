@@ -14,7 +14,11 @@ qu'elle prétend protéger.
 
 from __future__ import annotations
 
+import importlib.util
+import os
+import shutil
 import sqlite3
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -27,24 +31,57 @@ PYSIDE = REPO_ROOT / "interface"
 QML_SRC = PYSIDE / "qml"
 QML_MIRROR = QML_SRC / "AquaMeasure"
 
+
+def _mirror(case: unittest.TestCase) -> Path:
+    """Le module QML tel que l'application le génère au démarrage.
+
+    `qml/AquaMeasure/` n'est pas versionné (.gitignore) : `main.py`,
+    `_prepare_qml_module`, le recrée à chaque lancement. Une copie de travail
+    où l'application n'a jamais tourné n'en a donc pas : on le régénère à
+    l'identique (mêmes dossiers recopiés, même `tools/gen_qmldir.py`) dans un
+    dossier jetable, sans rien écrire sous interface/.
+    """
+    if (QML_MIRROR / "qmldir").is_file():
+        return QML_MIRROR
+    tmp = tempfile.TemporaryDirectory(prefix="qml_miroir_")
+    case.addCleanup(tmp.cleanup)
+    module_dir = Path(tmp.name) / QML_MIRROR.name
+    for sub in ("components", "pages", "style"):
+        if (QML_SRC / sub).is_dir():
+            shutil.copytree(QML_SRC / sub, module_dir / sub)
+    spec = importlib.util.spec_from_file_location(
+        "gen_qmldir_phase7", PYSIDE / "tools" / "gen_qmldir.py",
+    )
+    generator = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(generator)
+    generator.write_qmldir(module_dir)
+    return module_dir
+
 # Extensions dans lesquelles une référence pendante compte vraiment. Les notes
 # de conception (docs/refonte-donnees, .cursor/plans) parlent au passé de ce
 # qui a été retiré : c'est leur rôle, elles sont exclues.
 _CODE_SUFFIXES = {".py", ".qml", ".bat", ".spec", ".qrc"}
 # `tests` est exclu : ce fichier-ci cite forcément tout ce qu'il traque.
+#   `.claude` porte les copies de travail des agents (worktrees) : ce sont
+#   d'autres états du dépôt, pas celui qu'on teste. `release`, `build` et
+#   `dist` sont des sorties, pas du code source. (`data` n'est pas exclu par
+#   son nom : `qml/pages/data/` est du code.)
 _EXCLUDED_DIRS = {
     ".git", "__pycache__", ".venv", "docs", ".cursor", "node_modules", "tests",
+    ".claude", "release", "build", "dist",
 }
 
 
 def _code_files() -> list[Path]:
+    """Les fichiers de code du dépôt, en élaguant les dossiers exclus pendant
+    le parcours (un `rglob` les parcourait en entier : plus de 900 s quand le
+    venv et les worktrees d'agents sont présents)."""
     out: list[Path] = []
-    for path in REPO_ROOT.rglob("*"):
-        if not path.is_file() or path.suffix.lower() not in _CODE_SUFFIXES:
-            continue
-        if any(part in _EXCLUDED_DIRS for part in path.relative_to(REPO_ROOT).parts):
-            continue
-        out.append(path)
+    for root, dirs, files in os.walk(REPO_ROOT):
+        dirs[:] = [d for d in dirs if d not in _EXCLUDED_DIRS]
+        for name in files:
+            if Path(name).suffix.lower() in _CODE_SUFFIXES:
+                out.append(Path(root) / name)
     return out
 
 
@@ -144,9 +181,7 @@ class ComposantsQmlMortsTest(unittest.TestCase):
                 )
 
     def test_aucune_reference_qml_ni_qmldir(self):
-        generated = QML_MIRROR / "qmldir"
-        # Le miroir n'existe pas avant le premier lancement d'un clone neuf.
-        qmldir = generated.read_text(encoding="utf-8") if generated.is_file() else ""
+        qmldir = (_mirror(self) / "qmldir").read_text(encoding="utf-8")
         for name in self.MORTS:
             with self.subTest(name=name):
                 self.assertNotIn(name, qmldir)
@@ -187,13 +222,14 @@ class SauvegardeFusionneeTest(TempDirCase):
         )
         self.assertIn("def backupNow", storage)
 
-    def test_sauvegarde_et_export_utilisent_leurs_controleurs(self):
-        roots = [QML_SRC] + ([QML_MIRROR] if QML_MIRROR.is_dir() else [])
-        for root in roots:
+    def test_les_deux_boutons_appellent_le_meme_slot(self):
+        for root in (QML_SRC, _mirror(self)):
             exports = (root / "pages/data/DataExportTab.qml").read_text(encoding="utf-8")
             settings = (root / "pages/SettingsPage.qml").read_text(encoding="utf-8")
             with self.subTest(root=root.name):
-                self.assertIn("ProTools.exportSession(Sessions.selectedId)", exports)
+                # Lot S (11/12/2026) : « Sauvegarder la base » de l'écran
+                # d'export doublait Préférences, seul endroit désormais.
+                self.assertNotIn("Storage.backupNow()", exports)
                 self.assertIn("Storage.backupNow()", settings)
                 self.assertNotIn("DbExplorer.backupDatabase", exports)
 

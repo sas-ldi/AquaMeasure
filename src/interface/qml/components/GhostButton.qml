@@ -16,6 +16,13 @@ Rectangle {
     property bool   small:   false
     property bool   active:  false
     property bool   fill:    false
+    // Lien texte : action secondaire d'une fiche, sans contour ni fond
+    // (une seule action pleine par fiche). `danger` : geste destructeur.
+    property bool   link:    false
+    property bool   danger:  false
+    // Libellé plus large que la place donnée : deux lignes au lieu d'une
+    // coupe (fiche resserrée). Sans effet tant que le libellé tient.
+    property bool   wrap:    false
 
     // Condition métier. false = action indisponible, mais le bouton reste
     // interactif pour pouvoir expliquer.
@@ -38,11 +45,14 @@ Rectangle {
     // deux boutons a libelle long imposaient sinon plus de 400 px au volet.
     Layout.minimumWidth: Math.min(lbl.implicitWidth + Theme.s3, Theme.buttonMinWidth)
 
-    implicitHeight: root.small ? 26 : Theme.controlH
-    implicitWidth: root.fill ? 0 : (lbl.implicitWidth + (root.small ? Theme.s3 * 2 : Theme.s4 * 2))
+    implicitHeight: Math.max(root.small ? Theme.sz(26) : Theme.controlH,
+                             root.wrap ? lbl.implicitHeight + Theme.s2 : 0)
+    implicitWidth: root.fill ? 0
+        : (lbl.implicitWidth + (root.link ? Theme.s1 * 2 : (root.small ? Theme.s3 * 2 : Theme.s4 * 2)))
     radius: Theme.radiusSm
 
     color: {
+        if (root.link)        return ma.containsMouse && root.actionable ? Theme.surfaceHover : "transparent"
         if (!root.actionable) return Theme.surfaceDisabled
         if (root.active)      return Theme.accentSoft
         if (ma.pressed)       return Theme.surfaceActive
@@ -54,7 +64,7 @@ Rectangle {
         if (!root.actionable) return Theme.borderDisabled
         return root.active ? Theme.accent : Theme.border
     }
-    border.width: 1
+    border.width: root.link ? 0 : 1
 
     Behavior on color { ColorAnimation { duration: Theme.motionFast } }
 
@@ -68,11 +78,15 @@ Rectangle {
         width: Math.min(implicitWidth, Math.max(0, root.width - Theme.s2))
         horizontalAlignment: Text.AlignHCenter
         elide: Text.ElideRight
+        wrapMode: root.wrap ? Text.WordWrap : Text.NoWrap
+        maximumLineCount: root.wrap ? 2 : 1
         text: root.text
         font.family: Theme.fontFamily
-        font.pixelSize: root.small ? Theme.fzSm : Theme.fzBase
+        font.pixelSize: root.link ? Theme.fzMd : (root.small ? Theme.fzSm : Theme.fzBase)
+        font.underline: root.link && root.actionable && ma.containsMouse
         color: {
             if (!root.actionable) return Theme.textDisabled
+            if (root.link)        return root.danger ? Theme.danger : Theme.accentText
             if (root.active)      return Theme.accentText
             return Theme.textMuted
         }
@@ -102,11 +116,10 @@ Rectangle {
         }
     }
 
-    ToolTip {
+    AppToolTip {
         delay: root._tipPinned ? 0 : 400
         visible: (ma.containsMouse || root._tipPinned) && text.length > 0
-        text: root.actionable
-            ? root.tooltipText
-            : (root.disabledReason.length > 0 ? root.disabledReason : root.tooltipText)
+        text: root.actionable || root.disabledReason.length === 0
+            ? Theme.tipFor(root.text, root.tooltipText) : root.disabledReason
     }
 }

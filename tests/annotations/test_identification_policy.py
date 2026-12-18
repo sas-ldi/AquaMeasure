@@ -101,9 +101,12 @@ class IdentificationPolicyMatrixTest(TempDbCase):
         expected_count = sum(self.expected.values())
         self.assertEqual(fdb.count_validated_crops("species-matrix"), expected_count)
         summary = fdb.list_species_summary()
+        # Depuis le 03/09/2026 (commit c685cec), le bilan sépare les
+        # observations validées (`annotation_count`, la matrice partagée) des
+        # vignettes déjà enregistrées sur disque (`crop_count`) : ces
+        # observations n'ont encore aucune vignette.
         self.assertEqual(summary[0]["annotation_count"], expected_count)
-        # Aucun crop n'a été matérialisé par ce jeu de données. Le résumé
-        # distingue désormais les observations des images conservées.
+        self.assertEqual(summary[0]["pending_reference_count"], expected_count)
         self.assertEqual(summary[0]["crop_count"], 0)
 
         added = fg.build_references_for_taxon(
@@ -177,9 +180,12 @@ class IdentificationPolicyMatrixTest(TempDbCase):
             catalog = fdb.species_promotion_eligibility(
                 "species-matrix", min_refs=1,
             )
-        # Une espèce déjà connue accepte aussi de nouvelles références.
+        # Règle du 03/09/2026 (commit c685cec) : une espèce déjà connue du
+        # catalogue Fishial peut recevoir des références locales en plus ; le
+        # bilan le dit au lieu de la refuser.
         self.assertTrue(catalog["eligible"])
         self.assertTrue(catalog["in_fishial_catalog"])
+        self.assertIn("références Fishial locales supplémentaires", catalog["reason"])
 
 
 if __name__ == "__main__":

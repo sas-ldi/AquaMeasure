@@ -258,7 +258,11 @@ class HumanSizeTest(unittest.TestCase):
         self.assertEqual(human_size(0), "0 o")
         self.assertEqual(human_size(512), "512 o")
         self.assertEqual(human_size(1536), "1,5 ko")
+        # Taille inconnue : un simple tiret, jamais de cadratin dans une
+        # chaîne affichée (règle de rédaction, commit ecb0d84 du 03/09/2026).
         self.assertEqual(human_size(None), "-")
+        for value in (None, 0, 512, 1536, 3 * 1024 ** 3):
+            self.assertNotIn("—", human_size(value))
 
 
 class ConfigLocationTest(TempDirCase):

@@ -19,6 +19,11 @@ SpinBox {
     Layout.minimumWidth: minReadableWidth
     stepSize: 1
     editable: true
+
+    // Valeur comptée en dixièmes (495 = « 49,5 ») : à lier à `textFromValue`
+    // et `valueFromText`. Virgule à l'écran, virgule ou point à la saisie.
+    readonly property var tenthsText: (v, locale) => (v / 10).toLocaleString(Qt.locale("fr_FR"), "f", 1)
+    readonly property var tenthsValue: (text, locale) => Math.round(parseFloat(String(text).replace(",", ".")) * 10)
     font.family: Theme.fontFamily
     font.pixelSize: Theme.fontBody
 

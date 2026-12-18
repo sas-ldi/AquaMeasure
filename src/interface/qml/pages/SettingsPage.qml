@@ -13,6 +13,14 @@ import AquaMeasure
 Item {
     id: root
     property var activeShortcutEditor: null
+    readonly property int readWidth: Theme.sz(Theme.contentMaxWidth)
+    // R-ENREG : la sauvegarde automatique, écrite sans erreur, le dit comme
+    // tout autre réglage.
+    function setAutoBackup(on) {
+        Storage.setAutoBackupEnabled(on)
+        if (Storage.autoBackupEnabled === on && Storage.backupMessageLevel !== "error")
+            Settings.reportSaved()
+    }
 
     // Écouter les clics sans les consommer : même le fond d'une carte ou
     // la barre de navigation doit permettre de quitter la saisie.
@@ -34,18 +42,21 @@ Item {
         }
     }
 
-    readonly property var behaviorLogos: [
-        { "symbol": "●", "label": qsTr("● Rond") },
-        { "symbol": "◆", "label": qsTr("◆ Losange") },
-        { "symbol": "■", "label": qsTr("■ Carré") },
-        { "symbol": "▲", "label": qsTr("▲ Triangle") },
-        { "symbol": "★", "label": qsTr("★ Étoile") },
-        { "symbol": "✚", "label": qsTr("✚ Croix") },
-        { "symbol": "▼", "label": qsTr("▼ Triangle bas") },
-        { "symbol": "◐", "label": qsTr("◐ Demi-cercle") },
-        { "symbol": "❋", "label": qsTr("❋ Éclat") },
-        { "symbol": "⬢", "label": qsTr("⬢ Hexagone") }
-    ]
+    // Pictogrammes du catalogue (Data.behaviorIcons) et leur nom à l'écran.
+    readonly property var behaviorLogoNames: ({
+        "bite": qsTr("Poisson qui mord"), "graze": qsTr("Feuille"),
+        "star": qsTr("Étoile"), "bolt": qsTr("Éclair"), "heart": qsTr("Cœur"),
+        "alert": qsTr("Alerte"), "eye": qsTr("Œil"), "arrow": qsTr("Flèche"),
+        "flag": qsTr("Drapeau"), "circle": qsTr("Rond")
+    })
+    readonly property var behaviorLogos: Data.behaviorIcons.map(function(name) {
+        return { "icon": name, "label": root.behaviorLogoNames[name] || name }
+    })
+
+    BehaviorLookPopup {
+        id: behaviorLook
+        parent: Overlay.overlay
+    }
 
     signal closeRequested()
 
@@ -56,8 +67,99 @@ Item {
 
     Shortcut {
         sequence: "Esc"
-        enabled: root.visible && !moveDialog.opened
+        enabled: root.visible && !moveDialog.opened && !restoreDialog.opened
         onActivated: root.closeRequested()
+    }
+
+    // Étiquette « Avant restauration » : aucun violet dans Theme.qml, et la
+    // maquette retenue (sauvegardes.png) en donne un à ce type seul.
+    readonly property color restoreTagColor: "#c4b5fd"
+    readonly property color restoreTagSoft: "#2a1f47"
+
+    function backupTagColors(kind) {
+        if (kind === "manuelle")
+            return { "fill": Theme.accent, "border": Theme.accent, "text": "#ffffff" }
+        if (kind === "avant-mise-a-jour")
+            return { "fill": Theme.warnSoft, "border": Theme.warn, "text": Theme.warn }
+        if (kind === "avant-restauration")
+            return { "fill": root.restoreTagSoft, "border": root.restoreTagColor, "text": root.restoreTagColor }
+        return { "fill": Theme.pendingBg, "border": Theme.border2, "text": Theme.textMuted }
+    }
+
+    function askRestore(entry) {
+        restoreDialog.entry = entry
+        restoreDialog.open()
+    }
+
+    // Bandeau d'information ou d'avertissement, aux couleurs du thème.
+    component NoticeBar: Rectangle {
+        id: notice
+        property string text: ""
+        property string level: "warn"   // warn | error | success | info
+        default property alias actions: actionsRow.data
+        readonly property color tone: level === "error" ? Theme.danger
+                                    : level === "success" ? Theme.ok
+                                    : level === "info" ? Theme.accentText : Theme.warn
+        Layout.fillWidth: true
+        visible: text.length > 0
+        implicitHeight: noticeRow.implicitHeight + Theme.s3 * 2
+        radius: Theme.radiusSm
+        color: level === "error" ? Theme.dangerSoft
+             : level === "success" ? Theme.okSoft
+             : level === "info" ? Theme.accentSoft : Theme.warnSoft
+        border.color: notice.tone
+        border.width: 1
+        opacity: visible ? 1 : 0
+        Behavior on opacity { NumberAnimation { duration: Theme.motionBase; easing.type: Theme.easeOut } }
+
+        RowLayout {
+            id: noticeRow
+            anchors.fill: parent
+            anchors.margins: Theme.s3
+            spacing: Theme.s3
+            // Pastille plutôt qu'un pictogramme de police : « ⚠ » n'existe
+            // pas dans IBM Plex et s'affichait en carré vide.
+            Rectangle {
+                Layout.preferredWidth: 20
+                Layout.preferredHeight: 20
+                Layout.alignment: Qt.AlignVCenter
+                radius: 10
+                color: notice.tone
+                // La coche est le glyphe vectoriel commun : « ✓ » n'existe
+                // pas dans IBM Plex, Windows le dessinait comme un « V ».
+                SessionBar.Glyph {
+                    objectName: "noticeCheckGlyph"
+                    visible: notice.level === "success"
+                    anchors.centerIn: parent
+                    width: 14
+                    height: 14
+                    name: "check"
+                    weight: 2.6
+                    tint: Theme.bg
+                }
+                AppLabel {
+                    visible: notice.level !== "success"
+                    anchors.centerIn: parent
+                    text: notice.level === "info" ? "i" : "!"
+                    color: Theme.bg
+                    font.pixelSize: Theme.fzSm
+                    font.weight: Font.Bold
+                }
+            }
+            AppLabel {
+                Layout.fillWidth: true
+                text: notice.text
+                color: notice.level === "info" ? Theme.text : notice.tone
+                font.pixelSize: Theme.fzMd
+                wrapMode: Text.WordWrap
+                Layout.alignment: Qt.AlignVCenter
+            }
+            RowLayout {
+                id: actionsRow
+                spacing: Theme.s2
+                Layout.alignment: Qt.AlignVCenter
+            }
+        }
     }
 
     ScrollView {
@@ -69,7 +171,11 @@ Item {
         contentWidth: availableWidth
 
         ColumnLayout {
-            width: Math.min(settingsScroll.availableWidth, Theme.contentMaxWidth)
+            // Colonne de lecture à l'échelle du texte (comme le registre des
+            // Données) : à 2560 px le texte grossit, la colonne aussi ; sinon
+            // les chemins se coupaient et « Ouvrir le dossier » sortait des
+            // cartes (30/11/2026).
+            width: Math.min(settingsScroll.availableWidth, root.readWidth)
             x: Math.max(0, (settingsScroll.availableWidth - width) / 2)
             spacing: Theme.spaceMd
 
@@ -93,24 +199,24 @@ Item {
                     Item { Layout.fillWidth: true }
                     GhostButton {
                         small: true
-                        text: qsTr("Recalculer les tailles")
-                        requires: !Storage.busy
-                        disabledReason: qsTr("Un traitement est en cours - patientez.")
-                        tooltipText: qsTr("Reparcourt les dossiers pour remesurer leur taille. Le calcul se fait en arrière-plan, l'application reste utilisable.")
-                        onClicked: Storage.recompute()
-                    }
-                    GhostButton {
-                        small: true
                         implicitWidth: implicitHeight
-                        text: "\u2715"
                         tooltipText: qsTr("Fermer les Préférences (Échap)")
                         onClicked: root.closeRequested()
+                        // « ✕ » n'existe pas dans IBM Plex (carré vide à
+                        // l'écran) : glyphe vectoriel commun.
+                        SessionBar.Glyph {
+                            anchors.centerIn: parent
+                            width: 12
+                            height: 12
+                            name: "close"
+                            tint: Theme.textMuted
+                        }
                     }
                 }
 
                 AppLabel {
                     Layout.fillWidth: true
-                    text: qsTr("Stockage, sauvegarde et identité de l'annotateur")
+                    text: qsTr("Stockage, sauvegardes et identité de l'annotateur")
                     font.pixelSize: Theme.fzSm
                     color: Theme.textMuted
                     wrapMode: Text.WordWrap
@@ -121,13 +227,16 @@ Item {
             //  1 · Racine des données
             // ══════════════════════════════════════════════════════
             AppCard {
+                Layout.maximumWidth: root.readWidth
                 Layout.fillWidth: true
                 title: qsTr("Emplacement des données")
                 iconName: "folder"
                 info: qsTr("Le dossier qui contient tout ce que l'application écrit. Par défaut, c'est le dossier du programme. Vous pouvez le placer ailleurs - un disque externe, un dossier synchronisé - pour libérer de la place ou pour que vos données soient sauvegardées automatiquement par ailleurs.")
-                subtitle: Storage.isDefaultRoot
-                    ? qsTr("Emplacement par défaut (dossier du programme)")
-                    : qsTr("Emplacement choisi par vous")
+                subtitle: !Storage.isDefaultRoot
+                    ? qsTr("Emplacement choisi par vous")
+                    : (Storage.rootNotice.length > 0
+                       ? qsTr("Emplacement par défaut (Documents)")
+                       : qsTr("Emplacement par défaut (dossier du programme)"))
 
                 AppLabel {
                     Layout.fillWidth: true
@@ -177,69 +286,74 @@ Item {
                 }
 
                 // Progression de la copie
-                ColumnLayout {
+                ProgressLine {
                     Layout.fillWidth: true
                     visible: Storage.busy
-                    spacing: Theme.s1
-
-                    ProgressBar {
-                        Layout.fillWidth: true
-                        indeterminate: true
-                    }
-                    AppLabel {
-                        Layout.fillWidth: true
-                        text: Storage.progressText
-                        font.pixelSize: Theme.fzXs
-                        color: Theme.textMuted
-                        elide: Text.ElideMiddle
-                    }
+                    text: Storage.progressText
                 }
 
                 // Changer `storage.json` suffit aux chemins, mais pas aux
                 // objets déjà vivants : la base est ouverte sur l'ancien
                 // fichier et les pages ont chargé leur registre depuis lui.
                 // On le dit plutôt que d'afficher une page cohérente sur des
-                // données qui ne le sont pas.
+                // données qui ne le sont pas, et on propose de redémarrer
+                // tout de suite : même chemin que la restauration
+                // (`Storage.restartNow`, verrou d'instance compris).
                 Rectangle {
+                    objectName: "moveRestartBanner"
                     Layout.fillWidth: true
                     visible: Storage.restartNeeded
-                    implicitHeight: restartLabel.implicitHeight + Theme.s3 * 2
+                    implicitHeight: restartRow.implicitHeight + Theme.s3 * 2
                     radius: Theme.radiusSm
                     color: Theme.warnSoft
                     border.color: Theme.warn
                     border.width: 1
 
-                    AppLabel {
-                        id: restartLabel
+                    RowLayout {
+                        id: restartRow
                         anchors.fill: parent
                         anchors.margins: Theme.s3
-                        text: qsTr("Emplacement changé. Fermez et rouvrez AquaMeasure pour que toutes les pages travaillent sur le nouveau dossier : la base d'annotations est encore ouverte sur l'ancien.")
-                        color: Theme.warn
-                        wrapMode: Text.WordWrap
+                        spacing: Theme.s3
+
+                        AppLabel {
+                            objectName: "moveRestartText"
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            Layout.alignment: Qt.AlignVCenter
+                            text: qsTr("Emplacement changé : la base d'annotations est encore ouverte sur l'ancien dossier. Redémarrez AquaMeasure pour que toutes les pages travaillent sur le nouveau.")
+                            color: Theme.warn
+                            wrapMode: Text.WordWrap
+                        }
+                        PrimaryButton {
+                            objectName: "moveRestartButton"
+                            Layout.alignment: Qt.AlignVCenter
+                            Layout.minimumWidth: implicitWidth
+                            text: qsTr("Redémarrer maintenant")
+                            requires: !Storage.busy
+                            disabledReason: qsTr("Une copie est en cours - attendez qu'elle se termine.")
+                            tooltipText: qsTr("Ferme AquaMeasure et le rouvre aussitôt sur le nouveau dossier.")
+                            onClicked: Storage.restartNow()
+                        }
                     }
                 }
 
-                RowLayout {
-                    Layout.fillWidth: true
-                    spacing: Theme.s2
-
-                    AppLabel {
-                        text: qsTr("Réglage enregistré dans :")
-                        font.pixelSize: Theme.fzXs
-                        color: Theme.textDim
-                    }
-                    InfoDot {
-                        diameter: 14
-                        text: qsTr("Ce petit fichier ne contient que votre choix d'emplacement, pas vos données. Il vit dans votre profil Windows, donc il survit à une mise à jour de l'application et ne dépend pas de l'endroit d'où vous la lancez - c'est ce qui empêche les calibrations de se perdre.")
-                    }
-                    AppLabel {
-                        Layout.fillWidth: true
-                        text: Storage.configPath
-                        font.pixelSize: Theme.fzXs
-                        font.family: Theme.monoFamily
-                        color: Theme.textDim
-                        elide: Text.ElideMiddle
-                    }
+                // Le dossier du programme est protégé (Program Files) : on
+                // dit où sont parties les données au lieu de le laisser
+                // deviner.
+                NoticeBar {
+                    objectName: "rootNotice"
+                    level: "info"
+                    text: Storage.rootNotice
+                }
+                NoticeBar {
+                    objectName: "syncWarning"
+                    level: "warn"
+                    text: Storage.syncWarning
+                }
+                NoticeBar {
+                    objectName: "diskWarning"
+                    level: "warn"
+                    text: Storage.diskWarning
                 }
             }
 
@@ -247,6 +361,7 @@ Item {
             //  2 · Détail des emplacements
             // ══════════════════════════════════════════════════════
             AppCard {
+                Layout.maximumWidth: root.readWidth
                 Layout.fillWidth: true
                 title: qsTr("Espace utilisé")
                 iconName: "database"
@@ -265,23 +380,26 @@ Item {
                 StorageLocationRow {
                     label: qsTr("Calibrations")
                     path: Storage.calibrationsPath
-                    details: qsTr("%1 · profil actif « %2 » · %3 profil(s) complet(s)")
+                    details: qsTr("%1 · profil actif « %2 » · %3")
                         .arg(Storage.calibrationsSize)
                         .arg(Storage.calibrationProfile)
                         .arg(Storage.calibrationProfileCount >= 0
-                             ? Storage.calibrationProfileCount : "?")
+                             ? Theme.plural(Storage.calibrationProfileCount, qsTr("profil complet"), qsTr("profils complets"))
+                             : qsTr("profils complets : ?"))
                     info: qsTr("Les mesures internes du banc stéréo : la géométrie des deux caméras, leur écartement, et le repère de synchronisation des deux vidéos. Sans elles, plus aucune longueur ne peut être calculée et les images ne peuvent plus être redressées. Les perdre oblige à refaire une calibration avec la mire - et invalide la comparaison avec les mesures passées.")
                 }
 
                 StorageLocationRow {
                     label: qsTr("Exports")
                     path: Storage.exportsPath
-                    details: qsTr("%1 · %2 export(s) tracé(s)%3")
+                    details: qsTr("%1 · %2%3")
                         .arg(Storage.exportsSize)
-                        .arg(Storage.exportCount >= 0 ? Storage.exportCount : "?")
+                        .arg(Storage.exportCount >= 0
+                             ? Theme.plural(Storage.exportCount, qsTr("export"), qsTr("exports"))
+                             : qsTr("exports : ?"))
                         .arg(Storage.lastExport.length > 0
                              ? qsTr(" · dernier : %1").arg(Storage.lastExport) : "")
-                    info: qsTr("Les jeux de données produits : tableaux CSV pour l'analyse, datasets d'images pour réentraîner l'IA. Chaque export est autonome - il emporte ses images - et daté ; aucun n'écrase le précédent. Les perdre ne perd pas votre travail (on peut ré-exporter depuis la base), mais perd la trace exacte de ce qui a été livré à un collègue ou publié.")
+                    info: qsTr("Les jeux de données produits : tableaux CSV pour l'analyse, jeux d'images pour réentraîner l'IA. Chaque export est autonome - il emporte ses images - et daté ; aucun n'écrase le précédent. Les perdre ne perd pas votre travail (on peut ré-exporter depuis la base), mais perd la trace exacte de ce qui a été livré à un collègue ou publié.")
                 }
 
                 StorageLocationRow {
@@ -293,44 +411,91 @@ Item {
             }
 
             // ══════════════════════════════════════════════════════
-            //  3 · Sauvegarde
+            //  3 · Sauvegardes
             // ══════════════════════════════════════════════════════
+            //
+            // Maquette retenue : design/retours-terrain-2026-10/images/
+            // sauvegardes.png. État en couleur, une action principale, la
+            // liste des sauvegardes avec leurs actions au survol.
             AppCard {
+                Layout.maximumWidth: root.readWidth
+                id: backupsCard
+                objectName: "backupsCard"
                 Layout.fillWidth: true
-                title: qsTr("Sauvegarde")
+                title: qsTr("Sauvegardes")
                 iconName: "save"
-                info: qsTr("Copier la base d'annotations ailleurs est la SEULE protection contre une panne de disque, une erreur de manipulation ou un vol. L'application ne le fait pas toute seule : c'est un geste volontaire, à répéter après chaque grosse session.")
+                info: qsTr("Une sauvegarde est un dossier daté, rangé dans le dossier « sauvegardes » de vos données. Il contient la base des mesures, les calibrations et synchros de chaque session, vos réglages et un inventaire. Pour vous protéger d'une panne du disque ou d'un vol, faites aussi « Sauvegarder vers… » sur un disque externe.")
 
-                Rectangle {
+                readonly property color stateColor: Storage.backupState === "ok" ? Theme.ok
+                                                  : Storage.backupState === "old" ? Theme.warn
+                                                  : Theme.danger
+
+                // Résultat du démarrage : restauration faite ou refusée.
+                NoticeBar {
+                    objectName: "startupNotice"
+                    level: Storage.startupNoticeLevel
+                    text: Storage.startupNotice
+                    GhostButton {
+                        small: true
+                        text: qsTr("Fermer")
+                        onClicked: Storage.dismissStartupNotice()
+                    }
+                }
+
+                // Ligne d'état : vert, ambre au-delà de 7 jours, rouge si aucune.
+                RowLayout {
                     Layout.fillWidth: true
-                    implicitHeight: backupRow.implicitHeight + Theme.s3 * 2
-                    radius: Theme.radiusSm
-                    color: Storage.backupOverdue ? Theme.warnSoft : Theme.panel
-                    border.color: Storage.backupOverdue ? Theme.warn : Theme.border
-                    border.width: 1
+                    spacing: Theme.s2
 
-                    ColumnLayout {
-                        id: backupRow
-                        anchors.fill: parent
-                        anchors.margins: Theme.s3
-                        spacing: Theme.s1
-
-                        AppLabel {
-                            Layout.fillWidth: true
-                            text: Storage.backupSummary
-                            color: Storage.backupOverdue ? Theme.warn : Theme.text
-                            wrapMode: Text.WordWrap
+                    Rectangle {
+                        Layout.preferredWidth: 20
+                        Layout.preferredHeight: 20
+                        radius: 10
+                        color: backupsCard.stateColor
+                        Behavior on color { ColorAnimation { duration: Theme.motionBase } }
+                        SessionBar.Glyph {
+                            objectName: "backupStateCheckGlyph"
+                            visible: Storage.backupState === "ok"
+                            anchors.centerIn: parent
+                            width: 14
+                            height: 14
+                            name: "check"
+                            weight: 2.6
+                            tint: Theme.bg
                         }
                         AppLabel {
-                            Layout.fillWidth: true
-                            visible: Storage.lastBackupPath.length > 0
-                            text: Storage.lastBackupPath
-                            font.family: Theme.monoFamily
-                            font.pixelSize: Theme.fzXs
-                            color: Theme.textDim
-                            elide: Text.ElideMiddle
+                            visible: Storage.backupState !== "ok"
+                            anchors.centerIn: parent
+                            text: Storage.backupState === "old" ? "!" : "×"
+                            color: Theme.bg
+                            font.pixelSize: Theme.fzSm
+                            font.weight: Font.Bold
                         }
                     }
+                    AppLabel {
+                        objectName: "backupStatusText"
+                        Layout.fillWidth: true
+                        text: Storage.backupStatusText
+                        wrapMode: Text.NoWrap
+                        color: backupsCard.stateColor
+                        font.pixelSize: Theme.fzMd
+                        font.weight: Font.DemiBold
+                        elide: Text.ElideRight
+                    }
+                    AppLabel {
+                        objectName: "freeSpaceText"
+                        text: Storage.freeSpaceText
+                        color: Storage.diskWarning.length > 0 ? Theme.warn : Theme.textMuted
+                        font.pixelSize: Theme.fzSm
+                    }
+                }
+
+                AppLabel {
+                    Layout.fillWidth: true
+                    text: qsTr("Chaque sauvegarde contient la base des mesures, les calibrations, les synchros et vos réglages. Les vidéos n'y sont pas : gardez-les sur leur disque.")
+                    color: Theme.textMuted
+                    font.pixelSize: Theme.fzSm
+                    wrapMode: Text.WordWrap
                 }
 
                 RowLayout {
@@ -338,22 +503,235 @@ Item {
                     spacing: Theme.s2
 
                     PrimaryButton {
+                        objectName: "backupNowButton"
                         text: qsTr("Sauvegarder maintenant")
                         requires: Storage.dbExists && !Storage.busy
                         disabledReason: Storage.dbExists
-                            ? qsTr("Un traitement est en cours - patientez.")
+                            ? qsTr("Un traitement est en cours : patientez.")
                             : qsTr("Aucune base à sauvegarder : le fichier d'annotations n'existe pas encore.")
-                        tooltipText: qsTr("Copie le fichier d'annotations dans un dossier de votre choix, avec la date dans son nom. Placez-le sur un autre disque que celui de travail - une copie sur le même disque ne protège de rien.")
+                        tooltipText: qsTr("Crée tout de suite une sauvegarde complète dans le dossier « sauvegardes » de vos données.")
                         onClicked: Storage.backupNow()
                     }
                     GhostButton {
-                        text: qsTr("Ouvrir la dernière sauvegarde")
-                        requires: Storage.lastBackupPath.length > 0
-                        disabledReason: qsTr("Aucune sauvegarde enregistrée pour l'instant.")
-                        tooltipText: qsTr("Ouvre le dossier où se trouve la dernière copie enregistrée.")
-                        onClicked: Storage.openPath(Storage.lastBackupPath)
+                        objectName: "backupToButton"
+                        text: qsTr("Sauvegarder vers…")
+                        requires: Storage.dbExists && !Storage.busy
+                        disabledReason: Storage.dbExists
+                            ? qsTr("Un traitement est en cours : patientez.")
+                            : qsTr("Aucune base à sauvegarder : le fichier d'annotations n'existe pas encore.")
+                        tooltipText: qsTr("Même sauvegarde, dans un dossier de votre choix : un disque externe ou une clé, à ranger ailleurs que l'ordinateur.")
+                        onClicked: Storage.backupTo()
                     }
                     Item { Layout.fillWidth: true }
+                    Switch {
+                        id: autoBackupSwitch
+                        objectName: "autoBackupSwitch"
+                        checked: Storage.autoBackupEnabled
+                        onToggled: root.setAutoBackup(checked)
+                        // Style Basic : rail = dark (coché) ou midlight,
+                        // poignée = window (light quand on appuie).
+                        palette {
+                            dark: Theme.ok
+                            midlight: Theme.border2
+                            window: Theme.text
+                            light: Theme.textMuted
+                            mid: Theme.border2
+                        }
+                    }
+                    AppLabel {
+                        text: qsTr("Sauvegarde automatique à la fermeture")
+                        color: Theme.text
+                        font.pixelSize: Theme.fzSm
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.setAutoBackup(!Storage.autoBackupEnabled)
+                        }
+                    }
+                }
+
+                ProgressLine {
+                    id: backupProgress
+                    Layout.fillWidth: true
+                    visible: Storage.busy && Storage.backupMessageLevel === "info"
+                    text: Storage.backupMessage
+                }
+                AppLabel {
+                    objectName: "backupMessage"
+                    Layout.fillWidth: true
+                    visible: Storage.backupMessage.length > 0 && !backupProgress.visible
+                    text: Storage.backupMessage
+                    color: Storage.backupMessageLevel === "error" ? Theme.danger
+                         : Storage.backupMessageLevel === "success" ? Theme.ok
+                         : Storage.backupMessageLevel === "warn" ? Theme.warn : Theme.textMuted
+                    font.pixelSize: Theme.fzSm
+                    wrapMode: Text.WrapAnywhere
+                }
+
+                // Restauration programmée : elle s'appliquera au démarrage.
+                NoticeBar {
+                    objectName: "restorePendingBanner"
+                    level: "info"
+                    text: Storage.restorePending ? Storage.restorePendingText : ""
+                    GhostButton {
+                        small: true
+                        text: qsTr("Annuler")
+                        tooltipText: qsTr("Renonce à la restauration : rien n'a encore été modifié.")
+                        onClicked: Storage.cancelRestore()
+                    }
+                    PrimaryButton {
+                        objectName: "restartNowButton"
+                        small: true
+                        text: qsTr("Redémarrer maintenant")
+                        tooltipText: qsTr("Ferme AquaMeasure et le rouvre aussitôt : la sauvegarde est remise en place avant l'ouverture de la base.")
+                        onClicked: Storage.restartNow()
+                    }
+                }
+
+                // Liste des sauvegardes : lignes de 48 px, actions au survol.
+                ColumnLayout {
+                    objectName: "backupList"
+                    Layout.fillWidth: true
+                    spacing: 0
+
+                    Rectangle {
+                        Layout.fillWidth: true
+                        implicitHeight: 1
+                        color: Theme.border2
+                        visible: Storage.backups.length > 0
+                    }
+
+                    Repeater {
+                        model: Storage.backups
+                        delegate: Rectangle {
+                            id: backupLine
+                            required property var modelData
+                            required property int index
+                            objectName: "backupRow"
+                            Layout.fillWidth: true
+                            implicitHeight: Theme.sz(Theme.space2xl)
+                            radius: Theme.radiusSm
+                            color: lineHover.hovered ? Theme.surfaceHover : "transparent"
+                            Behavior on color { ColorAnimation { duration: Theme.motionFast } }
+
+                            // Arrivée de la liste : fondu et léger glissement,
+                            // décalés d'une ligne à l'autre.
+                            opacity: 0
+                            transform: Translate { id: lineShift; y: Theme.s2 }
+                            SequentialAnimation {
+                                running: true
+                                PauseAnimation { duration: Math.min(backupLine.index, 8) * 30 }
+                                ParallelAnimation {
+                                    NumberAnimation { target: backupLine; property: "opacity"; to: 1; duration: Theme.motionBase; easing.type: Theme.easeOut }
+                                    NumberAnimation { target: lineShift; property: "y"; to: 0; duration: Theme.motionBase; easing.type: Theme.easeOut }
+                                }
+                            }
+
+                            HoverHandler { id: lineHover }
+
+                            Rectangle {
+                                anchors.left: parent.left
+                                anchors.right: parent.right
+                                anchors.bottom: parent.bottom
+                                height: 1
+                                color: Theme.border
+                            }
+
+                            RowLayout {
+                                anchors.fill: parent
+                                anchors.leftMargin: Theme.s3
+                                anchors.rightMargin: Theme.s2
+                                spacing: Theme.s3
+
+                                AppLabel {
+                                    Layout.preferredWidth: Theme.sz(130)
+                                    wrapMode: Text.NoWrap
+                                    text: backupLine.modelData.when
+                                    color: Theme.text
+                                    font.pixelSize: Theme.fzMd
+                                    elide: Text.ElideRight
+                                }
+                                Item {
+                                    Layout.preferredWidth: Theme.sz(150)
+                                    Layout.fillHeight: true
+                                    Rectangle {
+                                        readonly property var tone: root.backupTagColors(backupLine.modelData.kind)
+                                        anchors.verticalCenter: parent.verticalCenter
+                                        width: tagLabel.implicitWidth + Theme.s3 * 2
+                                        height: tagLabel.implicitHeight + Theme.s1 * 2
+                                        radius: Theme.radiusSm
+                                        color: tone.fill
+                                        border.color: tone.border
+                                        border.width: 1
+                                        AppLabel {
+                                            id: tagLabel
+                                            anchors.centerIn: parent
+                                            text: backupLine.modelData.kindLabel
+                                            color: parent.tone.text
+                                            font.pixelSize: Theme.fzSm
+                                            font.weight: Font.DemiBold
+                                        }
+                                    }
+                                }
+                                AppLabel {
+                                    Layout.fillWidth: true
+                                    text: backupLine.modelData.summary
+                                    wrapMode: Text.NoWrap
+                                    color: Theme.textMuted
+                                    font.pixelSize: Theme.fzMd
+                                    elide: Text.ElideRight
+                                }
+                            }
+
+                            // Actions au survol, posées par-dessus la fin de la
+                            // ligne : cachées, elles ne prennent aucune place
+                            // au résumé.
+                            RowLayout {
+                                anchors.right: parent.right
+                                anchors.rightMargin: Theme.s2
+                                anchors.verticalCenter: parent.verticalCenter
+                                spacing: Theme.s2
+                                opacity: lineHover.hovered ? 1 : 0
+                                enabled: lineHover.hovered
+                                Behavior on opacity { NumberAnimation { duration: Theme.motionFast } }
+                                GhostButton {
+                                    objectName: "backupOpenButton"
+                                    small: true
+                                    text: qsTr("Ouvrir le dossier")
+                                    tooltipText: qsTr("Ouvre ce dossier de sauvegarde dans l'explorateur.")
+                                    onClicked: Storage.openPath(backupLine.modelData.path)
+                                }
+                                GhostButton {
+                                    objectName: "backupRestoreButton"
+                                    small: true
+                                    text: qsTr("Restaurer…")
+                                    tooltipText: qsTr("Remet la base, les calibrations et les réglages dans l'état de cette sauvegarde, après confirmation.")
+                                    onClicked: root.askRestore(backupLine.modelData)
+                                }
+                            }
+                        }
+                    }
+
+                    // Aucune sauvegarde : on dit ce qui va se passer.
+                    AppLabel {
+                        objectName: "backupEmpty"
+                        Layout.fillWidth: true
+                        Layout.topMargin: Theme.s2
+                        visible: Storage.backups.length === 0
+                        text: qsTr("Aucune sauvegarde dans ce dossier pour l'instant. « Sauvegarder maintenant » en crée une ici ; ensuite, AquaMeasure en fait une par jour à la fermeture si la sauvegarde automatique est active.")
+                        color: Theme.textMuted
+                        font.pixelSize: Theme.fzSm
+                        wrapMode: Text.WordWrap
+                    }
+                }
+
+                AppLabel {
+                    objectName: "rotationText"
+                    Layout.fillWidth: true
+                    text: Storage.rotationText
+                    color: Theme.textDim
+                    font.pixelSize: Theme.fzXs
+                    wrapMode: Text.WordWrap
                 }
             }
 
@@ -361,10 +739,11 @@ Item {
             //  4 · Comportements
             // ══════════════════════════════════════════════════════
             AppCard {
+                Layout.maximumWidth: root.readWidth
                 Layout.fillWidth: true
                 title: qsTr("Comportements")
                 iconName: "point"
-                info: qsTr("Créez un événement, par exemple Bouchée ou Passage d’une raie. Ponctuel marque une seule image, avec ou sans piste. Durée décrit une action de In à Out. Les deux se combinent : Broutage sur une durée, puis Bouchées aux instants précis. La lettre de raccourci pose un point sur la piste ; Maj + la lettre le retire.")
+                info: qsTr("Créez un événement, par exemple Bouchée ou Passage d’une raie. Ponctuel marque une seule image. Durée suit le poisson d'un début à une fin. La touche d'un type ponctuel le pose sur le poisson ouvert, à l'image affichée ; Maj + la touche le retire. La touche d'un type de durée ouvre le suivi, la même touche l'arrête.")
 
                 RowLayout {
                     Layout.fillWidth: true
@@ -383,7 +762,7 @@ Item {
                         Layout.preferredWidth: 170
                         model: root.behaviorLogos
                         textRole: "label"
-                        currentIndex: 0
+                        currentIndex: Math.max(0, Data.behaviorIcons.indexOf(Data.behaviorDefaultIcon))
                     }
                     AppComboBox {
                         id: behaviorScope
@@ -402,7 +781,7 @@ Item {
                             : qsTr("Saisissez un nom de comportement.")
                         onClicked: {
                             const scope = behaviorScope.currentIndex === 0 ? "instant" : "interval"
-                            const logo = root.behaviorLogos[behaviorLogo.currentIndex].symbol
+                            const logo = root.behaviorLogos[behaviorLogo.currentIndex].icon
                             if (Data.addBehaviorType(behaviorName.text, scope, logo))
                                 behaviorName.text = ""
                         }
@@ -425,18 +804,35 @@ Item {
                             anchors.margins: Theme.s2
                             spacing: Theme.s2
 
-                            Rectangle {
-                                Layout.preferredWidth: 30
-                                Layout.preferredHeight: 30
-                                radius: 15
-                                color: modelData.color || Theme.accent
-                                border.color: Qt.lighter(color, 1.35)
-                                AppLabel {
-                                    anchors.centerIn: parent
-                                    text: modelData.symbol || "●"
-                                    color: "#ffffff"
-                                    font.pixelSize: Theme.fzMd
-                                    font.weight: Font.Bold
+                            // La pastille du type : un clic ouvre couleur et
+                            // pictogramme ; une image déposée dessus devient
+                            // son pictogramme.
+                            EventSymbol {
+                                id: lookPastille
+                                objectName: "behaviorLookPastille"
+                                Layout.preferredWidth: Theme.controlH
+                                Layout.preferredHeight: Theme.controlH
+                                icon: modelData.icon || ""
+                                symbol: modelData.symbol || ""
+                                tint: modelData.color || Theme.accent
+                                scale: lookDrop.containsDrag ? 1.15 : (lookMouse.containsMouse ? 1.06 : 1)
+                                Behavior on scale { NumberAnimation { duration: Theme.motionFast } }
+                                Accessible.role: Accessible.Button
+                                Accessible.name: qsTr("Couleur et pictogramme de %1").arg(modelData.label)
+                                MouseArea {
+                                    id: lookMouse
+                                    anchors.fill: parent
+                                    hoverEnabled: true
+                                    cursorShape: Qt.PointingHandCursor
+                                    onClicked: behaviorLook.openFor(modelData.id, lookPastille)
+                                }
+                                DropArea {
+                                    id: lookDrop
+                                    anchors.fill: parent
+                                    onDropped: (drop) => {
+                                        if (drop.urls && drop.urls.length > 0)
+                                            Data.importBehaviorIcon(modelData.id, String(drop.urls[0]))
+                                    }
                                 }
                             }
 
@@ -452,12 +848,13 @@ Item {
                                 font.pixelSize: Theme.fzXs
                             }
 
-                            // Lettre de raccourci : le champ manquait, donc un
-                            // type créé ici n'en avait jamais et le clavier
-                            // restait inutilisable pour marquer vite.
+                            // Touche du type, ponctuel ou durée. Lot U : la
+                            // touche d'un type de durée ouvre puis arrête
+                            // son suivi ; les deux touches communes Début
+                            // et Fin (I et O) ont disparu.
                             RowLayout {
                                 spacing: Theme.s1
-                                visible: typeof Pecks !== "undefined" && modelData.scope === "instant"
+                                visible: typeof Pecks !== "undefined"
                                 AppLabel {
                                     text: qsTr("Touche")
                                     color: Theme.textMuted
@@ -465,11 +862,12 @@ Item {
                                 }
                                 AppTextField {
                                     id: shortcutEditor
-                                    objectName: "behaviorShortcutField"
+                                    objectName: modelData.scope === "instant"
+                                        ? "behaviorShortcutField" : "followShortcutField"
                                     Layout.preferredWidth: 46
                                     horizontalAlignment: Text.AlignHCenter
                                     maximumLength: 1
-                                    placeholderText: "—"
+                                    placeholderText: "·"
                                     text: modelData.shortcut || ""
                                     onAccepted: root.forceActiveFocus()
                                     onActiveFocusChanged: {
@@ -530,6 +928,7 @@ Item {
             //  5 · Identité
             // ══════════════════════════════════════════════════════
             AppCard {
+                Layout.maximumWidth: root.readWidth
                 Layout.fillWidth: true
                 title: qsTr("Identité")
                 iconName: "user"
@@ -577,6 +976,10 @@ Item {
                 font.pixelSize: Theme.fzXs
                 wrapMode: Text.WordWrap
             }
+
+            // « Enregistré » passe en bas de la fenêtre : la page finit
+            // au-dessus, il ne se pose sur aucun bouton.
+            Item { Layout.preferredHeight: Theme.briefNoticeRoom }
         }
     }
 
@@ -597,7 +1000,7 @@ Item {
         closePolicy: Popup.CloseOnEscape
         parent: Overlay.overlay
         anchors.centerIn: parent
-        width: Math.min(600, Overlay.overlay ? Overlay.overlay.width - 48 : 600)
+        width: Theme.dialogWidth(600, parent ? parent.width : 0)
 
         background: Rectangle {
             color: Theme.elevated
@@ -662,6 +1065,110 @@ Item {
                     onClicked: {
                         moveDialog.close()
                         Storage.applyDataRoot(true)
+                    }
+                }
+            }
+        }
+    }
+
+    // ══════════════════════════════════════════════════════════
+    //  Dialogue : restaurer une sauvegarde ?
+    // ══════════════════════════════════════════════════════════
+    //
+    // Dit la date, le contenu, et qu'une copie de l'état actuel est faite
+    // d'abord. Rien n'est remplacé ici : la restauration est programmée et
+    // s'applique au prochain démarrage, base fermée.
+    Dialog {
+        id: restoreDialog
+        objectName: "restoreDialog"
+
+        property var entry: ({})
+
+        // Titre dans le contenu : l'en-tête par défaut du style Basic sort
+        // en bandeau blanc, hors du thème sombre.
+        modal: true
+        padding: Theme.s6
+        closePolicy: Popup.CloseOnEscape
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Theme.dialogWidth(600, parent ? parent.width : 0)
+
+        enter: Transition {
+            NumberAnimation { property: "opacity"; from: 0; to: 1; duration: Theme.motionBase; easing.type: Theme.easeOut }
+            NumberAnimation { property: "scale"; from: 0.97; to: 1; duration: Theme.motionBase; easing.type: Theme.easeOut }
+        }
+        exit: Transition {
+            NumberAnimation { property: "opacity"; from: 1; to: 0; duration: Theme.motionFast; easing.type: Theme.easeIn }
+        }
+
+        background: Rectangle {
+            color: Theme.elevated
+            radius: Theme.radiusMd
+            border.color: Theme.border
+            border.width: 1
+        }
+
+        contentItem: ColumnLayout {
+            spacing: Theme.s3
+
+            AppLabel {
+                Layout.fillWidth: true
+                text: qsTr("Restaurer cette sauvegarde ?")
+                font.pixelSize: Theme.fzXl
+                font.weight: Font.DemiBold
+            }
+            AppLabel {
+                objectName: "restoreDialogDate"
+                Layout.fillWidth: true
+                text: qsTr("Sauvegarde du %1").arg(restoreDialog.entry.longWhen || "")
+                font.pixelSize: Theme.fzLg
+                font.weight: Font.DemiBold
+                wrapMode: Text.WordWrap
+            }
+            AppLabel {
+                Layout.fillWidth: true
+                text: qsTr("Type : %1").arg(restoreDialog.entry.kindLabel || "")
+                color: Theme.textMuted
+                font.pixelSize: Theme.fzSm
+            }
+            AppLabel {
+                objectName: "restoreDialogContent"
+                Layout.fillWidth: true
+                text: qsTr("Elle contient %1").arg(restoreDialog.entry.contentText || "")
+                wrapMode: Text.WordWrap
+            }
+            NoticeBar {
+                objectName: "restoreDialogSafety"
+                level: "info"
+                text: qsTr("Avant de la remettre en place, AquaMeasure copie l'état actuel dans une sauvegarde « Avant restauration » : vous pourrez revenir en arrière.")
+            }
+            AppLabel {
+                Layout.fillWidth: true
+                text: qsTr("La restauration se fait au prochain démarrage d'AquaMeasure. Les vidéos ne sont pas touchées.")
+                font.pixelSize: Theme.fzSm
+                color: Theme.textDim
+                wrapMode: Text.WordWrap
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: Theme.s1
+                spacing: Theme.s2
+
+                GhostButton {
+                    objectName: "restoreCancelButton"
+                    text: qsTr("Annuler")
+                    tooltipText: qsTr("Ferme sans rien programmer.")
+                    onClicked: restoreDialog.close()
+                }
+                Item { Layout.fillWidth: true }
+                PrimaryButton {
+                    objectName: "restoreConfirmButton"
+                    text: qsTr("Programmer la restauration")
+                    tooltipText: qsTr("La sauvegarde sera remise en place au prochain démarrage, après une copie de l'état actuel.")
+                    onClicked: {
+                        restoreDialog.close()
+                        Storage.scheduleRestore(restoreDialog.entry.path)
                     }
                 }
             }

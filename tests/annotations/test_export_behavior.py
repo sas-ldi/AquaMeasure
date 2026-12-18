@@ -401,6 +401,35 @@ class EventsJsonlTest(BehaviorFixture):
         self.assertGreater(broute["total_duration_s"], 0)
         self.assertIsNotNone(broute["events_per_minute"])
 
+    def test_manifeste_dit_la_vraie_provenance(self):
+        """Relecture du 29/11 : le manifeste annonçait `temporal_events` seul.
+
+        Les événements posés sur un poisson sans piste (`fish_events`) et les
+        anciens drapeaux sortent aussi : le manifeste et le rapport le disent,
+        table par table.
+        """
+        from src.annodb.fish_events import add_fish_event
+        from src.annodb.models import SpatialAnnotation
+
+        with session_scope(self.db_path) as session:
+            session.add(SpatialAnnotation(
+                id="nu", media_id="vid", frame_index=12, frame_ref="absolute",
+                geom_type="bbox", source="manual",
+                geometry_json=json.dumps({"x1": 10, "y1": 10, "x2": 40, "y2": 30, "units": "px"}),
+            ))
+            session.flush()
+            add_fish_event(session, annotation_id="nu", event_type="bite", frame_start=14,
+                           author="Camille")
+        result = self.export("provenance", fmt="events_jsonl")
+        source = result.manifest["source"]
+        for table in export_behavior.EVENT_SOURCE_TABLES:
+            self.assertIn(table, source["table"])
+        self.assertEqual(source["events_by_source_table"],
+                         {"fish_events": 1, "temporal_events": 4})
+        self.assertEqual(result.report["events_by_source_table"],
+                         source["events_by_source_table"])
+        self.assertEqual(sum(source["events_by_source_table"].values()), source["event_count"])
+
     def test_events_jsonl_n_ecrit_pas_de_csv_ava(self):
         result = self.export("sans_ava", fmt="events_jsonl")
         self.assertFalse((result.output_dir / export_behavior.EVENTS_CSV).exists())
@@ -507,7 +536,10 @@ class BehaviorSplitTest(BehaviorFixture):
             (result.output_dir / "splits.json").read_text(encoding="utf-8")
         )
         self.assertEqual(splits["split_by"], "media")
+        # Valeur historique gardée pour les scripts qui la lisent ; le
+        # LISEZ-MOI dit l'unité réelle (l'événement daté, toutes tables).
         self.assertEqual(splits["unit"], "temporal_events")
+        self.assertEqual(splits["unit"], export_behavior.SPLIT_UNIT)
         listes = [g for names in splits["group_ids"].values() for g in names]
         self.assertEqual(len(listes), len(set(listes)))
         # Un seul média : il ne peut être que d'un seul côté.

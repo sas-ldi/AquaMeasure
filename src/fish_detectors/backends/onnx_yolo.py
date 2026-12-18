@@ -38,7 +38,16 @@ class OnnxYoloBackend(DetectorBackend):
 
         providers = [p for p in ("CUDAExecutionProvider", "CPUExecutionProvider")
                      if p in ort.get_available_providers()]
-        self._session = ort.InferenceSession(str(self.weights), providers=providers)
+        options = ort.SessionOptions()
+        if "CUDAExecutionProvider" not in providers:
+            # Même borne que PyTorch sur processeur (cpu.py) : la vidéo, le
+            # suivi et l'interface tournent à côté.
+            from fish_detectors.cpu import cpu_threads
+
+            options.intra_op_num_threads = cpu_threads()
+        self._session = ort.InferenceSession(
+            str(self.weights), sess_options=options, providers=providers,
+        )
         self._input = self._session.get_inputs()[0]
         shape = self._input.shape
         # shape = [batch, 3, H, W] ; dimensions dynamiques -> repli sur le spec.

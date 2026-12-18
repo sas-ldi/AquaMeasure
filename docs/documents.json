@@ -1,38 +1,38 @@
 [
   {
+    "source": "DEMARRAGE_RAPIDE.md",
+    "category": "01_Utilisation",
+    "stem": "AquaMeasure_Demarrage_Rapide",
+    "label": "Démarrage rapide",
+    "purpose": "Le parcours typique en six étapes, sur une page"
+  },
+  {
     "source": "MANUEL_UTILISATEUR.md",
     "category": "01_Utilisation",
     "stem": "AquaMeasure_Manuel_Utilisateur",
     "label": "Manuel utilisateur",
-    "purpose": "Sessions, synchronisation, calibration, mesure et suivi"
+    "purpose": "Chaque écran, chaque geste, les raccourcis et les blocages courants"
   },
   {
     "source": "DETECTEURS.md",
     "category": "01_Utilisation",
     "stem": "AquaMeasure_Guide_Extension_Modeles_Detection",
     "label": "Modèles IA",
-    "purpose": "Charger des poids, mettre à jour les modèles et transférer Fishial"
+    "purpose": "Choisir, ajouter et mettre à jour un modèle ; bibliothèque Fishial locale"
   },
   {
-    "source": "methodes/CALIBRATION_STEREO.md",
+    "source": "GUIDE_TECHNIQUE_AQUAMEASURE.md",
     "category": "02_Calibration_et_mesure",
-    "stem": "AquaMeasure_Note_Calibration_Stereo",
-    "label": "Calibration stéréo",
-    "purpose": "Mire, modèle géométrique, scan et contrôles de calibration"
-  },
-  {
-    "source": "methodes/MESURE_STEREO.md",
-    "category": "02_Calibration_et_mesure",
-    "stem": "AquaMeasure_Note_Mesure_Stereo",
-    "label": "Mesure stéréo",
-    "purpose": "Triangulation, disparité, erreurs et vérification des longueurs"
+    "stem": "AquaMeasure_Guide_Technique",
+    "label": "Guide technique",
+    "purpose": "Synchronisation par flash, calibration ChArUco, redressement, mesure et précision"
   },
   {
     "source": "GUIDE_DEVELOPPEUR.md",
     "category": "03_Code_et_donnees",
     "stem": "AquaMeasure_Guide_Developpeur",
-    "label": "Guide du code",
-    "purpose": "Organisation du projet, contrôleurs, tests et compilation"
+    "label": "Guide développeur",
+    "purpose": "Organisation du code, interface QML et Python, ajout d'un modèle, tests et compilation"
   },
   {
     "source": "technique/BASE_DE_DONNEES.md",

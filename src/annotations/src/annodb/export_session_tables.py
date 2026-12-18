@@ -15,22 +15,27 @@ from pathlib import Path
 from sqlalchemy import func, select
 
 from . import frame_ref as fref
-from .identification import is_authoritative_identification, resolve_track_taxa
+from . import measurement_points as mpoints
+from .measurement_doubt import CSV_DOUBT_DESCRIPTIONS, CSV_DOUBT_FIELDS, csv_doubt_values
+from .identification import (
+    IDENTIFICATION_STATES, identification_state, is_authoritative_identification, resolve_track_taxa,
+)
 from .models import (
     EventType, FrameAbundance, MediaAsset, SpatialAnnotation,
     SpatialBehaviorFlag, TemporalEvent, Track, TrackSample,
 )
 from .session_stats import _bbox_csv_fields, _resolve_hierarchy, _taxon_fields
-from .sessions import frame_offset_for_media
+from .sessions import frame_offset_for_media, session_operator
 
 
 CONTEXT = "session_id session_name site session_date operator pair_number camera_role media_id video_name".split()
-TAXON = "taxon_node_id family genus species common_name identification_status identification_authoritative".split()
+TAXON = "taxon_node_id family genus species common_name identification_state identification_status identification_authoritative".split()
 FRAME = "frame_index frame_ref frame_index_source frame_ref_source frame_status time_s".split()
 POSITION = "position_x_mm position_y_mm position_z_mm".split()
 BBOX = "bbox_x1 bbox_y1 bbox_x2 bbox_y2 geometry_space cx cy".split()
 OBSERVATION_FIELDS = CONTEXT + ["annotation_id", "fish_key"] + FRAME + TAXON + [
-    "measurement_mm", "has_measurement", *POSITION, *BBOX, "geometry_json",
+    "measurement_mm", "has_measurement", *CSV_DOUBT_FIELDS, *mpoints.CSV_FIELDS,
+    *POSITION, *BBOX, "geometry_json",
     "track_id", "external_track_id", "has_tracking", "track_link_status",
     "track_start_frame", "track_end_frame", "track_sample_count",
     "has_observation_actions", "has_track_actions", "behaviors",
@@ -62,7 +67,7 @@ COUNT_FIELDS = CONTEXT + ["count_id"] + FRAME + [
 VIDEO_FIELDS = CONTEXT + [
     "video_path", "video_available", "sha256", "media_type", "fps", "frame_count",
     "duration_s", "width_px", "height_px", "captured_at", "frame_offset",
-    "calibration_id", "calibration_profile", "calibration_sha256", "max_n_media",
+    "decalage_synchro_images", "calibration_id", "calibration_profile", "calibration_sha256", "max_n_media",
     "validated_frame_count", "notes",
 ]
 SUMMARY_FIELDS = CONTEXT[:5] + [
@@ -84,7 +89,8 @@ TABLES = {
 # Définitions partagées entre tables ; les unités restent hors des cellules.
 DESCRIPTIONS = {
     "session_id": "Identifiant stable de la session", "session_name": "Nom de la session",
-    "site": "Site de la session", "session_date": "Date de la session", "operator": "Opérateur de la session",
+    "site": "Site de la session", "session_date": "Date de la session", "operator": ("Opérateur de la session ; à défaut, l'annotateur ou les annotateurs qui ont "
+                 "enregistré ses observations ; vide si personne ne s'est identifié"),
     "pair_number": "Numéro de prise stéréo, à partir de 1", "camera_role": "Caméra gauche ou droite",
     "media_id": "Identifiant stable du média", "video_name": "Nom du fichier vidéo",
     "annotation_id": "Identifiant unique de l'observation, clé de session.csv",
@@ -96,8 +102,9 @@ DESCRIPTIONS = {
     "frame_status": "ok, offset_unknown, outside_video ou invalid_interval ; la donnée source reste conservée",
     "time_s": "Temps de la frame absolue dans la vidéo ; vide si FPS ou index inconnu",
     "taxon_node_id": "Identifiant du taxon retenu", "family": "Famille", "genus": "Genre",
-    "species": "Espèce", "common_name": "Nom commun",
-    "identification_status": "Statut enregistré de l'identification",
+    "species": "Espèce ; vide si non déterminée", "common_name": "Nom commun",
+    "identification_state": " ; ".join(IDENTIFICATION_STATES) + " : espèce vide pour les deux derniers",
+    "identification_status": "Statut enregistré de l'identification (code de la base)",
     "identification_authoritative": "1 si une identification humaine est retenue, 0 sinon",
     "measurement_mm": "Longueur enregistrée dans la fiche ; vide si non mesurée",
     "has_measurement": "1 si une longueur est enregistrée, 0 sinon",
@@ -133,7 +140,7 @@ DESCRIPTIONS = {
     "match_score": "Score de correspondance stéréo", "match_method": "Méthode de correspondance stéréo",
     "origin": "Origine de la position : auto, keyframe ou interpolated", "edited_by": "Auteur de la correction de position",
     "event_id": "Identifiant unique de l'action, conservé pour les événements sur piste",
-    "source_table": "temporal_events pour une piste, spatial_behavior_flags pour une fiche",
+    "source_table": "temporal_events pour une piste, fish_events pour un poisson sans piste, spatial_behavior_flags pour un ancien drapeau de fiche",
     "event_type": "Clé stable du type d'action", "event_type_id": "Identifiant du type d'action",
     "label": "Nom du type, y compris personnalisé", "scope": "instant pour un point, interval pour une durée",
     "catalog_scope": "Portée enregistrée dans le catalogue, conservée même pour un ancien libellé de fiche",
@@ -150,7 +157,13 @@ DESCRIPTIONS = {
     "video_path": "Chemin enregistré vers la vidéo", "video_available": "Fichier source actuellement accessible",
     "sha256": "Empreinte du média", "media_type": "Type de média", "fps": "Fréquence d'image",
     "frame_count": "Nombre total de frames", "width_px": "Largeur de la vidéo", "height_px": "Hauteur de la vidéo",
-    "captured_at": "Date de capture enregistrée", "frame_offset": "Décalage de timeline figé sur la prise",
+    "captured_at": "Date de capture enregistrée",
+    "frame_offset": ("Début de la timeline figé sur la prise (image absolue = image de timeline + "
+                     "frame_offset) ; ce n'est pas le décalage entre les caméras"),
+    "decalage_synchro_images": ("Décalage de synchro de la prise : image droite moins image gauche du "
+                                "même instant, le nombre et le signe affichés par la page Synchronisation "
+                                "(positif : la droite est en retard) ; vide si la prise a été figée "
+                                "avant que ce décalage soit gardé"),
     "calibration_id": "Identifiant de calibration", "calibration_profile": "Nom du profil de calibration",
     "calibration_sha256": "Empreinte de la calibration", "notes": "Notes enregistrées", "status": "État de la session",
     "pair_count": "Nombre de prises", "media_count": "Nombre de médias",
@@ -159,6 +172,8 @@ DESCRIPTIONS = {
     "track_with_samples_count": "Nombre de pistes contenant des positions", "event_count": "Nombre d'actions enregistrées, toutes sources",
     "counted_frame_count": "Nombre d'images avec un comptage", "validated_frame_count": "Nombre d'images dont le comptage est validé",
 }
+DESCRIPTIONS.update(CSV_DOUBT_DESCRIPTIONS)
+DESCRIPTIONS.update(mpoints.CSV_DESCRIPTIONS)
 for _axis in ("x", "y", "z"):
     DESCRIPTIONS[f"position_{_axis}_mm"] = f"Position stéréo {_axis.upper()} enregistrée ; vide si absente"
 for _name in ("bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2", "cx", "cy"):
@@ -207,7 +222,8 @@ def export_session_tables(db, capture, preview, media_rows, output_dir):
         for mid in (pair.get("left_media_id"), pair.get("right_media_id")) if mid
     }
     offsets = {mid: frame_offset_for_media(db, mid) for mid in media_ids}
-    base = dict(zip(CONTEXT[:5], (capture.id, capture.name, capture.site, preview.get("session_date"), capture.operator)))
+    base = dict(zip(CONTEXT[:5], (capture.id, capture.name, capture.site, preview.get("session_date"),
+                                       session_operator(db, capture))))
 
     def context(mid):
         source, media = selection[mid], media_by_id[mid]
@@ -231,10 +247,13 @@ def export_session_tables(db, capture, preview, media_rows, output_dir):
 
     hierarchy_cache = {}
 
-    def taxonomy(node_id, status, authoritative):
+    def taxonomy(node_id, owner, authoritative):
+        """Colonnes de taxon d'une fiche ou d'une piste (`owner`)."""
         if node_id not in hierarchy_cache:
             hierarchy_cache[node_id] = _taxon_fields(_resolve_hierarchy(db, node_id))
-        return {"taxon_node_id": node_id, **hierarchy_cache[node_id], "identification_status": status,
+        return {"taxon_node_id": node_id, **hierarchy_cache[node_id],
+                "identification_state": identification_state(owner, authoritative=bool(authoritative)),
+                "identification_status": owner.identification_status,
                 "identification_authoritative": bool(authoritative)}
 
     annotations = list(db.scalars(select(SpatialAnnotation).where(
@@ -292,7 +311,7 @@ def export_session_tables(db, capture, preview, media_rows, output_dir):
         row = event_row(track.media_id, event.id, event.event_type, event.frame_start, event.frame_end, event.frame_ref,
             source_table="temporal_events", annotation_id=None, track_id=track.id,
             external_track_id=track.external_track_id, fish_key="track:" + track.id,
-            **taxonomy(track_taxa[track.id], track.identification_status, track_taxa[track.id] is not None),
+            **taxonomy(track_taxa[track.id], track, track_taxa[track.id] is not None),
             source=event.source, author=event.author, confidence=event.confidence,
             metadata_json=event.metadata_json, created_at=event.created_at)
         event_rows.append(row)
@@ -308,8 +327,29 @@ def export_session_tables(db, capture, preview, media_rows, output_dir):
             source_table="spatial_behavior_flags", annotation_id=annotation.id, track_id=annotation.track_id,
             external_track_id=track.external_track_id if track else None,
             fish_key="track:" + track.id if track else "observation:" + annotation.id,
-            **taxonomy(annotation.taxon_node_id, annotation.identification_status, is_authoritative_identification(annotation)),
+            **taxonomy(annotation.taxon_node_id, annotation, is_authoritative_identification(annotation)),
             source="manual", author=flag.author, confidence=None, metadata_json=None, created_at=flag.created_at)
+        event_rows.append(row)
+        flags_by_annotation[annotation.id].append(row)
+    # Instants et durées posés sur un poisson sans piste (lot E1) : datés,
+    # avec leur poisson, comme partout ailleurs.
+    from .fish_events import FishEvent, ensure_table
+
+    ensure_table(db)
+    for fish_event in db.scalars(select(FishEvent).where(FishEvent.media_id.in_(media_ids))
+                                 .order_by(FishEvent.media_id, FishEvent.frame_start, FishEvent.id)):
+        annotation = annotations_by_id.get(fish_event.spatial_annotation_id)
+        if annotation is None:
+            continue
+        track = track_by_id.get(annotation.track_id)
+        row = event_row(annotation.media_id, fish_event.id, fish_event.event_type,
+            fish_event.frame_start, fish_event.frame_end, fish_event.frame_ref,
+            source_table="fish_events", annotation_id=annotation.id, track_id=annotation.track_id,
+            external_track_id=track.external_track_id if track else None,
+            fish_key="track:" + track.id if track else "observation:" + annotation.id,
+            **taxonomy(annotation.taxon_node_id, annotation, is_authoritative_identification(annotation)),
+            source=fish_event.source, author=fish_event.author, confidence=None, metadata_json=None,
+            created_at=fish_event.created_at)
         event_rows.append(row)
         flags_by_annotation[annotation.id].append(row)
 
@@ -321,8 +361,10 @@ def export_session_tables(db, capture, preview, media_rows, output_dir):
             yield {**context(ann.media_id), "annotation_id": ann.id,
                 "fish_key": "track:" + track.id if track else "observation:" + ann.id,
                 **frame_values(ann.media_id, ann.frame_index, ann.frame_ref),
-                **taxonomy(ann.taxon_node_id, ann.identification_status, is_authoritative_identification(ann)),
+                **taxonomy(ann.taxon_node_id, ann, is_authoritative_identification(ann)),
                 "measurement_mm": ann.measurement_mm, "has_measurement": ann.measurement_mm is not None,
+                **csv_doubt_values(ann.measurement_mm, ann.geometry_json),
+                **mpoints.csv_values(ann.measurement_mm, ann.measurement_points_json),
                 **{key: getattr(ann, key) for key in POSITION}, **_bbox_csv_fields(geom, media_by_id[ann.media_id]),
                 "geometry_space": geom.get("space"), "geometry_json": ann.geometry_json,
                 "track_id": ann.track_id, "external_track_id": track.external_track_id if track else None,
@@ -340,7 +382,7 @@ def export_session_tables(db, capture, preview, media_rows, output_dir):
     def track_rows():
         for track in tracks:
             yield {**context(track.media_id), "track_id": track.id, "external_track_id": track.external_track_id,
-                "fish_key": "track:" + track.id, **taxonomy(track_taxa[track.id], track.identification_status, track_taxa[track.id] is not None),
+                "fish_key": "track:" + track.id, **taxonomy(track_taxa[track.id], track, track_taxa[track.id] is not None),
                 "proposed_taxon_node_id": track.taxon_node_id, "has_tracking": sample_counts.get(track.id, 0) > 0,
                 "first_frame": track.first_frame, "last_frame": track.last_frame,
                 "start_time_s": seconds(track.media_id, track.first_frame), "end_time_s": seconds(track.media_id, track.last_frame),
@@ -377,6 +419,7 @@ def export_session_tables(db, capture, preview, media_rows, output_dir):
                 "sha256": media.sha256, "media_type": media.media_type, "fps": media.fps, "frame_count": media.frame_count,
                 "duration_s": seconds(mid, media.frame_count), "width_px": media.width, "height_px": media.height,
                 "captured_at": media.captured_at, "frame_offset": offsets[mid],
+                "decalage_synchro_images": pair.get("sync_delta"),
                 "calibration_id": media.calibration_id or pair.get("calibration_id"),
                 "calibration_profile": pair.get("calibration_profile"), "calibration_sha256": pair.get("calibration_sha256"),
                 "max_n_media": max_by_media[mid], "validated_frame_count": len(validated[mid]), "notes": media.notes}
@@ -393,7 +436,8 @@ def export_session_tables(db, capture, preview, media_rows, output_dir):
     for (name, (fields, grain)), rows in zip(TABLES.items(), row_sources):
         exported[name] = _write_csv(output_dir / name, fields, rows)
         for key in fields:
-            unit = "mm" if key.endswith("_mm") else ("s" if key.endswith("_s") else ("pixel" if key in BBOX[:4] + ["cx", "cy", "width_px", "height_px"] else ""))
+            pixels = BBOX[:4] + ["cx", "cy", "width_px", "height_px", *mpoints.CSV_POINT_FIELDS]
+            unit = "mm" if key.endswith("_mm") else ("s" if key.endswith("_s") else ("pixel" if key in pixels else ""))
             description = DESCRIPTIONS[key]
             if name == "videos.csv" and key == "duration_s":
                 description = "Durée du fichier : nombre de frames / FPS"
@@ -411,12 +455,37 @@ CSV_README = (
     "evenements.csv : chaque action une seule fois, sur piste ou sur fiche, avec type et frames.\n"
     "comptages.csv : comptages IA, corrections manuelles, validation et MaxN par vidéo.\n"
     "videos.csv et resume_session.csv : prises, calibration et métadonnées de session.\n"
+    "Synchro : decalage_synchro_images est le décalage affiché par la page Synchronisation, "
+    "image droite moins image gauche du même instant (+3 : la droite est en retard de 3 images). "
+    "frame_offset garde son sens d'avant : le début de la timeline, un autre nombre.\n"
     "dictionnaire.csv : définition et unité de chaque colonne du paquet CSV.\n\n"
     "Excel : Données > À partir d'un fichier texte/CSV, encodage UTF-8, séparateur virgule. "
     "Les décimales utilisent un point ; choisir une locale anglaise pour les colonnes numériques "
     "si Excel français ne les reconnaît pas. Les identifiants sont du texte.\n"
     "Une cellule vide est une donnée absente, zéro reste une valeur. "
+    "Espèce (et genre, famille) : une cellule vide veut dire « pas d'espèce retenue », jamais « NA » écrit. "
+    "La colonne identification_state dit pourquoi : « identifié » ; « à identifier » "
+    "(poisson enregistré sans espèce, à reprendre plus tard) ; « non identifiable » "
+    "(NA choisi sur la fiche : le cliché ne permet pas de conclure). "
+    "species_is_na et ses voisines gardent le NA choisi rang par rang. "
+    "R : read.csv(\"session.csv\", na.strings = \"\") lit l'espèce vide comme NA ; "
+    "Python : pandas.read_csv(\"session.csv\") la lit comme NaN. "
+    "Dans les deux cas, distinguer avec identification_state, par exemple "
+    "subset(d, identification_state == \"à identifier\") ou d[d.identification_state == \"à identifier\"].\n"
     "Un texte commençant par =, +, - ou @ est préfixé d'une apostrophe pour empêcher une formule Excel.\n"
+    "Longueurs : measurement_doubtful vaut 1 pour une longueur douteuse (écart entre les vues, "
+    "longueur invraisemblable, calibration d'une autre résolution), gardée ou non malgré le doute ; "
+    "measurement_doubt_reason dit pourquoi. Le bilan les exclut de ses statistiques : pour une "
+    "moyenne dans R ou Excel, filtrez measurement_doubtful égal à 0.\n"
+    "Points A et B : point_a_left_x à point_b_right_y sont les extrémités mesurées, vue gauche et "
+    "vue droite, en pixels de l'image source (non rectifiée) ; measurement_points_json garde aussi "
+    "les points de la vue rectifiée et l'empreinte de sa calibration, de quoi revoir la mesure sur "
+    "l'image ou la recalculer avec une autre calibration. measurement_points_status vaut not_stored "
+    "pour une longueur enregistrée avant le 07/12/2026 : ses points n'ont pas été gardés, les "
+    "cellules restent vides.\n"
+    "operator : l'opérateur de la session ; à défaut, l'annotateur ou les annotateurs qui ont "
+    "enregistré ses observations. La cellule reste vide si personne ne s'est identifié dans "
+    "l'application : aucun nom n'est inventé.\n"
     "Relier les fichiers par annotation_id, track_id et media_id. Compter les événements dans evenements.csv, "
     "pas dans les positions de piste. fish_key regroupe les fiches d'une même piste ; "
     "il ne reconnaît pas un animal entre deux pistes ou deux vidéos.\n"

@@ -64,11 +64,13 @@ ColumnLayout {
                             easing.type: Theme.easeOut
                         }
                     }
-                    Text {
+                    SessionBar.Glyph {
                         anchors.centerIn: parent
-                        text: "\u25BC"
-                        font.pixelSize: 10
-                        color: Theme.textMuted
+                        width: Theme.sz(16)
+                        height: width
+                        rotation: 90
+                        name: "chevronRight"
+                        tint: Theme.textMuted
                     }
                 }
 

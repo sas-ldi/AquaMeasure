@@ -54,6 +54,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from . import croissant, datapackage, export_behavior, export_tracking
+from . import measurement_points as mpoints
 from . import sessions as sessions_mod
 from .export_media import (
     REASON_FRAME_NON_IDENTIFIEE,
@@ -66,7 +67,11 @@ from .export_media import (
     git_commit,
     materialize_frame_image,
 )
-from .identification import is_authoritative_identification, resolve_track_taxa
+from .identification import (
+    identification_state,
+    is_authoritative_identification,
+    resolve_track_taxa,
+)
 from .models import (
     Calibration,
     EXPORT_STATUS_COMPLETED,
@@ -78,11 +83,41 @@ from .models import (
     SpatialAnnotation,
     Track,
 )
-from .rectify import IMAGE_SPACE_RAW, load_left_rectifier
+from .rectify import (
+    IMAGE_SPACE_RAW,
+    has_workbench_context,
+    load_left_rectifier,
+    load_left_rectifier_by_sha,
+    load_session_left_rectifier,
+    workbench_owner_session,
+)
+from .rename_retry import rename_with_retry
 from .spatial import bbox_from_geometry, geometry_space, parse_geometry
 from .taxonomy import resolve_to_rank, resolve_to_rank_name
 
 log = logging.getLogger(__name__)
+
+# Clé du cache des rectifieurs où l'on note les médias sortis sans leur
+# calibration (images restées brutes) : le rapport d'export les liste.
+UNCALIBRATED_KEY = ("__sans_calibration__",)
+
+
+def _note_uncalibrated(cache: Dict[tuple, Any], media_id: str) -> None:
+    cache.setdefault(UNCALIBRATED_KEY, set()).add(str(media_id))
+
+
+def uncalibrated_media(session: Session, cache: Dict[tuple, Any]) -> List[Dict[str, str]]:
+    """Médias exportés sans leur calibration : ``media_id`` et nom du fichier.
+
+    Le journal le disait seul ; l'utilisateur le voit maintenant dans le
+    résultat de l'export (rapport, `session.json`, message de l'application).
+    """
+    out = []
+    for media_id in sorted(cache.get(UNCALIBRATED_KEY) or ()):
+        media = session.get(MediaAsset, media_id)
+        path = str(media.rel_path or "") if media is not None else ""
+        out.append({"media_id": media_id, "name": Path(path).name if path else media_id})
+    return out
 
 
 def _frame_rectifier(
@@ -133,8 +168,13 @@ def _frame_rectifier(
         or (pair.calibration_sha256 if pair is not None else None)
         or ""
     )
-    if not profile:
-        return default_rectifier
+    if not profile or not expected_sha:
+        fallback = _session_fallback_rectifier(
+            pair, default_rectifier=default_rectifier, cache=cache, profile=profile,
+        )
+        if fallback is None:
+            _note_uncalibrated(cache, frame.media_id)
+        return fallback
     key = (str(profile), str(expected_sha))
     if key not in cache:
         candidate = load_left_rectifier(profile=str(profile))
@@ -142,11 +182,54 @@ def _frame_rectifier(
             getattr(candidate, "calibration_sha256", "") or ""
         ) if candidate is not None else ""
         if expected_sha and actual_sha != str(expected_sha):
+            # La session exportée n'est peut-être pas la session active :
+            # sa calibration est alors rangée dans son propre dossier.
+            stored = load_left_rectifier_by_sha(str(expected_sha), profile_name=str(profile))
+            if stored is not None:
+                candidate = stored
+                actual_sha = str(expected_sha)
+        if expected_sha and actual_sha != str(expected_sha):
             log.warning(
                 "Calibration %s indisponible ou modifiée pour le média %s ; "
                 "la frame reste brute.", profile, frame.media_id,
             )
             candidate = None
+        cache[key] = candidate
+    if cache[key] is None:
+        _note_uncalibrated(cache, frame.media_id)
+    return cache[key]
+
+
+def _session_fallback_rectifier(
+    pair: Any, *, default_rectifier: Any, cache: Dict[tuple, Any], profile: Any = None,
+):
+    """Prise sans calibration enregistrée : celle de SA session, jamais une autre.
+
+    L'établi (`default_rectifier`) porte la calibration de la session active :
+    il ne sert que si la prise appartient à cette session, ou s'il n'y a pas
+    encore de sessions par contexte (pas d'`active_context.json`, ancienne
+    installation). Sinon : la calibration rangée de la session
+    (`camera_parameters/sessions/<id>/calibration/`), à défaut l'image reste
+    brute et le manifeste le dit (`raw_metadata`).
+    """
+    if pair is None or not has_workbench_context():
+        return default_rectifier
+    # Repli historique de `pair_for_media` : la session elle-même.
+    session_id = str(
+        pair.id if isinstance(pair, CaptureSession) else (pair.session_id or "")
+    )
+    if session_id and workbench_owner_session() == session_id:
+        return default_rectifier
+    key = ("session", session_id)
+    if key not in cache:
+        candidate = load_session_left_rectifier(
+            session_id, profile_name=str(profile) if profile else None,
+        )
+        if candidate is None:
+            log.warning(
+                "Aucune calibration rangée pour la session %s : ses frames restent brutes.",
+                session_id,
+            )
         cache[key] = candidate
     return cache[key]
 
@@ -161,6 +244,46 @@ SPLIT_BY_MEDIA = "media"
 SPLIT_BY_SESSION = "session"
 SPLIT_BY_SITE = "site"
 SPLIT_BY_VALUES: Tuple[str, ...] = (SPLIT_BY_MEDIA, SPLIT_BY_SESSION, SPLIT_BY_SITE)
+
+# Grains du jeu d'entraînement d'une ou plusieurs sessions (lot X) :
+# - `take` : une prise entière (ses deux caméras) d'un seul côté du découpage ;
+# - `block` : blocs d'images contiguës d'une prise, coupés aux plus grands
+#   écarts de temps (jamais au milieu d'une piste), pour éviter qu'une image
+#   et sa voisine se retrouvent de part et d'autre ;
+# - `auto` : session si l'export en couvre assez, sinon prise, sinon blocs,
+#   en retenant le premier grain qui remplit entraînement, validation et
+#   test. La décision est écrite dans splits.json (`decision`).
+SPLIT_BY_TAKE = "take"
+SPLIT_BY_BLOCK = "block"
+SPLIT_BY_AUTO = "auto"
+SESSION_SPLIT_VALUES: Tuple[str, ...] = (SPLIT_BY_TAKE, SPLIT_BY_BLOCK, SPLIT_BY_AUTO)
+# Nombre de blocs visé pour tout l'export (réparti entre prises selon leurs images).
+BLOCK_TARGET = 20
+# En dessous, le grain ne peut pas tenir des proportions 70/15/15 : on descend.
+MIN_SESSIONS_FOR_SESSION_SPLIT = 3
+MIN_TAKES_FOR_TAKE_SPLIT = 6
+
+
+def multi_session_note(export_format: str) -> str:
+    """Ce que contient l'export de plusieurs sessions, au format choisi :
+    la phrase de la fenêtre « Exporter ces sessions » (page Sessions).
+
+    Tableaux : un dossier par session, sans découpage. Jeux d'images : un
+    seul jeu, découpé par session entière seulement à partir de
+    `MIN_SESSIONS_FOR_SESSION_SPLIT` sessions (et si chaque sous-ensemble
+    reçoit des images), sinon par prise ou par bloc d'images (`auto_grains`).
+    """
+    if export_format == "csv":
+        return ("Un dossier de tableaux par session, sans découpage en entraînement, "
+                "validation et test.")
+    return (f"Un seul jeu pour ces sessions, découpé en entraînement, validation et test : "
+            f"par session entière à partir de {MIN_SESSIONS_FOR_SESSION_SPLIT} sessions, sinon "
+            f"par prise ou par bloc d'images. Le LISEZ-MOI dit lequel.")
+TOO_FEW_IMAGES_TEXT = (
+    "Trop peu d'images pour remplir entraînement, validation et test "
+    "({images} image(s) utilisable(s), {groups} groupe(s)) : annotez davantage "
+    "d'images, ou d'autres prises, puis exportez à nouveau."
+)
 
 RANK_FISH = "fish"
 FISH_CLASS = "fish"
@@ -214,12 +337,32 @@ DEFAULT_STRICT_GROUPING = 0.5
 _GROUP_SAMPLE = 50
 
 # Nom et version entrent dans le nom du dossier : un `/` ou un `..` y créerait
-# un export ailleurs que sous la racine demandée.
-_SAFE_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+# un export ailleurs que sous la racine demandée. Les lettres accentuées sont
+# admises (« Hélène » ne devient plus « H_l_ne ») : ni `/`, ni `\`, ni `..`
+# en tête ne passent.
+_SAFE_TOKEN = re.compile(r"^[^\W_][\w.+-]*$")
 
 MANIFEST_NAME = "manifest.json"
 SPLITS_NAME = "splits.json"
 REPORT_NAME = "export_report.json"
+# Images des événements posés hors des images de piste (jeu de suivi),
+# rangées comme les autres par sous-ensemble : `event_images/<split>/`.
+EVENT_IMAGES_DIR = "event_images"
+# Clé de `coco_vid.json` listant chaque image d'événement une seule fois.
+EVENT_IMAGES_KEY = "event_images"
+# Règle de découpage des événements du jeu de suivi, écrite telle quelle au
+# manifeste, dans session.json et dans le LISEZ-MOI.
+EVENT_SPLIT_RULE = (
+    "chaque image d'événement est planifiée avec les images de piste : elle "
+    "rejoint le groupe de découpage de sa vidéo (ou de sa prise, de son bloc, "
+    "de sa session) et va dans le sous-ensemble de ce groupe ; un événement, "
+    "sur une piste ou posé sur un poisson sans piste, porte le sous-ensemble de "
+    "ses images et un intervalle n'est jamais coupé entre deux blocs"
+)
+# Fréquence supposée d'une vidéo sans fréquence connue, pour convertir la garde
+# entre sous-ensembles (secondes) en images : la plus courante des caméras
+# d'action ; une garde trop large ne coûte qu'un bloc de moins.
+GUARD_FALLBACK_FPS = 30.0
 # Descripteur Frictionless des tables CSV d'un export scelle.
 DATAPACKAGE_NAME = "datapackage.json"
 # Descripteur Croissant (MLCommons) - ecrit a la racine de tout export scelle.
@@ -748,6 +891,235 @@ def group_key_for_frame(
     return key
 
 
+def _take_of_media(session: Session, media_id: str, cache: Dict[str, str]) -> str:
+    """Identifiant de la prise du média ("" s'il n'est dans aucune prise)."""
+    if media_id not in cache:
+        pair = sessions_mod.pair_for_media(session, media_id)
+        cache[media_id] = str(pair.id) if pair is not None else ""
+    return cache[media_id]
+
+
+def take_groups(
+    session: Session, frames: Sequence[ExportFrame], degraded: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """Groupe = la prise (gauche et droite ensemble) ; un média hors prise reste seul."""
+    cache: Dict[str, str] = {}
+    out: Dict[str, str] = {}
+    for frame in frames:
+        take = _take_of_media(session, frame.media_id, cache)
+        if take:
+            out[frame.key] = f"take:{take}"
+        else:
+            out[frame.key] = f"media:{frame.media_id}"
+            if degraded is not None:
+                degraded[frame.media_id] = "aucune prise ne référence ce média"
+    return out
+
+
+def _cuts(indices: List[int], wanted: int, spans: Sequence[Tuple[int, int]]) -> List[int]:
+    """Positions de coupe (après `indices[i]`) aux plus grands écarts permis.
+
+    Un écart n'est permis que si aucune piste ne l'enjambe : une piste coupée
+    en deux ferait apprendre et évaluer le même poisson.
+    """
+    gaps = []
+    for i in range(len(indices) - 1):
+        left, right = indices[i], indices[i + 1]
+        if any(start <= left and end >= right for start, end in spans):
+            continue
+        gaps.append((right - left, -i, i))
+    gaps.sort(reverse=True)
+    return sorted(i for _gap, _neg, i in gaps[: max(0, wanted - 1)])
+
+
+def block_groups(
+    session: Session,
+    frames: Sequence[ExportFrame],
+    *,
+    spans_by_media: Optional[Dict[str, List[Tuple[int, int]]]] = None,
+    target: int = BLOCK_TARGET,
+    degraded: Optional[Dict[str, str]] = None,
+) -> Dict[str, str]:
+    """Blocs d'images contiguës, prise par prise (les deux caméras ensemble).
+
+    Les images d'une prise sont rangées par index ; on coupe aux plus grands
+    écarts de temps, jamais au milieu d'une piste, en `target` blocs au total
+    répartis entre prises selon leur nombre d'images. Les index des deux
+    caméras sont comparés tels quels (le décalage de synchro, quelques
+    images, est négligé devant la taille d'un bloc).
+    """
+    cache: Dict[str, str] = {}
+    by_take: Dict[str, List[ExportFrame]] = defaultdict(list)
+    for frame in frames:
+        take = _take_of_media(session, frame.media_id, cache)
+        if not take:
+            take = f"media-{frame.media_id}"
+            if degraded is not None:
+                degraded[frame.media_id] = "aucune prise ne référence ce média"
+        by_take[take].append(frame)
+    distinct = {
+        take: sorted({int(f.frame_index) for f in items}) for take, items in by_take.items()
+    }
+    total = sum(len(v) for v in distinct.values()) or 1
+    out: Dict[str, str] = {}
+    for take in sorted(by_take):
+        indices = distinct[take]
+        spans: List[Tuple[int, int]] = []
+        for frame in by_take[take]:
+            spans.extend((spans_by_media or {}).get(frame.media_id, []))
+        wanted = max(1, round(target * len(indices) / total))
+        cuts = _cuts(indices, min(wanted, len(indices)), sorted(set(spans)))
+        block_of_index: Dict[int, int] = {}
+        block = 0
+        cut_set = set(cuts)
+        for position, value in enumerate(indices):
+            block_of_index[value] = block
+            if position in cut_set:
+                block += 1
+        for frame in by_take[take]:
+            out[frame.key] = f"block:{take}:{block_of_index[int(frame.frame_index)]:03d}"
+    return out
+
+
+def auto_grains(session: Session, frames: Sequence[ExportFrame]) -> List[str]:
+    """Grains essayés dans l'ordre : session, prise, blocs."""
+    media_ids = {frame.media_id for frame in frames}
+    take_cache: Dict[str, str] = {}
+    takes = {_take_of_media(session, mid, take_cache) for mid in media_ids} - {""}
+    captures = set()
+    for mid in media_ids:
+        capture = sessions_mod.find_session_for_media(session, mid)
+        if capture is not None:
+            captures.add(capture.id)
+    grains = []
+    if len(captures) >= MIN_SESSIONS_FOR_SESSION_SPLIT:
+        grains.append(SPLIT_BY_SESSION)
+    if len(takes) >= MIN_TAKES_FOR_TAKE_SPLIT:
+        grains.append(SPLIT_BY_TAKE)
+    grains.append(SPLIT_BY_BLOCK)
+    return grains
+
+
+def groups_for_grain(
+    session: Session,
+    frames: Sequence[ExportFrame],
+    grain: str,
+    *,
+    strict_grouping: Optional[float],
+    spans_by_media: Optional[Dict[str, List[Tuple[int, int]]]] = None,
+) -> Tuple[Dict[str, str], Dict[str, Any]]:
+    """(groupe de chaque image, bilan des replis) pour un grain donné."""
+    degraded: Dict[str, str] = {}
+    if grain == SPLIT_BY_TAKE:
+        group_of_frame = take_groups(session, frames, degraded)
+    elif grain == SPLIT_BY_BLOCK:
+        group_of_frame = block_groups(
+            session, frames, spans_by_media=spans_by_media, degraded=degraded,
+        )
+    else:
+        cache: Dict[str, str] = {}
+        group_of_frame = {
+            frame.key: group_key_for_frame(session, frame, grain, cache, degraded=degraded)
+            for frame in frames
+        }
+    info = grouping_degradation(
+        grain,
+        {frame.media_id for frame in frames}, degraded, group_of_frame,
+        strict_grouping=strict_grouping,
+    )
+    return group_of_frame, info
+
+
+def _planned_images(frames: Sequence[ExportFrame], plan: "SplitPlan") -> Dict[str, int]:
+    counts = {name: 0 for name in SPLIT_NAMES}
+    for frame in frames:
+        counts[plan.split_of_frame(frame.key)] += 1
+    return counts
+
+
+def plan_with_grain(
+    session: Session,
+    frames: Sequence[ExportFrame],
+    split_by: str,
+    *,
+    classify,
+    seed: int,
+    ratios: Dict[str, float],
+    class_weight: Dict[str, int],
+    replay: Optional[Dict[str, Any]],
+    strict_grouping: Optional[float],
+    spans_by_media: Optional[Dict[str, List[Tuple[int, int]]]] = None,
+    primary_keys: Optional[Set[str]] = None,
+):
+    """Groupes, règle NA et découpage, au grain demandé ou choisi (`auto`).
+
+    `classify(group_of_frame)` rend (classes par groupe, groupes NA, détail).
+    Pour les grains de session (`take`, `block`, `auto`), un sous-ensemble
+    resté vide reçoit le plus petit groupe identifié d'entraînement, tant
+    qu'il en reste un en entraînement (`plan.filled`). La décision est
+    rangée dans `plan.decision` (grain retenu, raison, essais).
+
+    `primary_keys` (jeu de suivi) : les images qui disent si un sous-ensemble
+    est rempli, les images de piste quand il y en a. Les autres (images
+    d'événement) sont découpées avec elles mais ne remplissent rien : sans
+    cela, une seule image d'événement en validation privait le suivi de sa
+    validation. Par défaut, toutes les images comptent.
+    """
+    primary = [f for f in frames if primary_keys is None or f.key in primary_keys]
+    grains = auto_grains(session, frames) if split_by == SPLIT_BY_AUTO else [split_by]
+    fill = split_by in SESSION_SPLIT_VALUES
+    tried: List[Dict[str, Any]] = []
+    result = None
+    for grain in grains:
+        group_of_frame, degraded_info = groups_for_grain(
+            session, frames, grain, strict_grouping=strict_grouping,
+            spans_by_media=spans_by_media,
+        )
+        classes_of_group, na_groups, detail = classify(group_of_frame)
+        plan = plan_splits(
+            frames, group_of_frame, split_by=grain, seed=seed, ratios=ratios,
+            classes_of_group=classes_of_group, class_weight=class_weight,
+            na_groups=na_groups, replay=replay, fill_empty=fill,
+            primary_keys=primary_keys,
+        )
+        counts = _planned_images(primary, plan)
+        ok = all(counts[name] > 0 for name in SPLIT_NAMES)
+        tried.append({
+            "grain": grain, "group_count": len(plan.split_of_group),
+            "planned_images": counts, "all_splits_filled": ok,
+        })
+        result = (group_of_frame, degraded_info, classes_of_group, na_groups, detail, plan)
+        if ok:
+            break
+    group_of_frame, degraded_info, classes_of_group, na_groups, detail, plan = result
+    last = tried[-1]
+    decision: Dict[str, Any] = {
+        "requested": split_by,
+        "grain": plan.split_by,
+        "seed": int(seed),
+        "ratios": dict(ratios),
+        "tried": tried,
+        "filled_from_train": list(plan.filled),
+    }
+    if split_by == SPLIT_BY_AUTO:
+        decision["reason"] = {
+            SPLIT_BY_SESSION: "assez de sessions : chaque session reste d'un seul côté",
+            SPLIT_BY_TAKE: "assez de prises : chaque prise (ses deux caméras) reste d'un seul côté",
+            SPLIT_BY_BLOCK: (
+                "trop peu de sessions ou de prises : blocs d'images contiguës de chaque "
+                "prise, coupés aux plus grands écarts de temps et jamais au milieu d'une piste"
+            ),
+        }.get(plan.split_by, "")
+    if not last["all_splits_filled"]:
+        usable = sum(1 for frame in primary if group_of_frame[frame.key] not in na_groups)
+        decision["warning"] = TOO_FEW_IMAGES_TEXT.format(
+            images=usable,
+            groups=len({group_of_frame[frame.key] for frame in primary} - set(na_groups)),
+        )
+    plan.decision = decision
+    return group_of_frame, degraded_info, classes_of_group, na_groups, detail, plan
+
+
 def grouping_degradation(
     split_by: str,
     media_ids: Set[str],
@@ -822,6 +1194,10 @@ class SplitPlan:
     # Groupes que le rejeu plaçait en val/test et que la règle NA a ramenés en
     # train : le rejeu fige un découpage, il n'autorise pas à rouvrir la fuite.
     na_replay_overrides: List[Dict[str, str]] = field(default_factory=list)
+    # Grains de session : groupes déplacés d'entraînement vers un sous-ensemble vide.
+    filled: List[Dict[str, str]] = field(default_factory=list)
+    # Grain retenu, raison, essais (voir `plan_with_grain`).
+    decision: Optional[Dict[str, Any]] = None
 
     @property
     def strategy(self) -> str:
@@ -957,6 +1333,8 @@ def plan_splits(
     class_weight: Dict[str, int],
     na_groups: Set[str],
     replay: Optional[Dict[str, Any]] = None,
+    fill_empty: bool = False,
+    primary_keys: Optional[Set[str]] = None,
 ) -> SplitPlan:
     """Affecte chaque **groupe entier** à un split.
 
@@ -976,13 +1354,24 @@ def plan_splits(
     3. **Stratification gloutonne** - les classes rares d'abord, chaque groupe
        allant au split qui en manque le plus, sous contrainte de ratio. Jamais
        en cassant un groupe.
+    4. **Entraînement utilisable** - s'il existe un groupe intégralement
+       identifié, l'entraînement en garde au moins un (sinon le dérivé YOLO,
+       qui retire les images à poisson non identifié, n'aurait aucune image
+       d'entraînement). Prime sur la validation et le test, jamais sur la
+       règle NA ni sur un groupe rejoué.
+
+    `primary_keys` : images qui comptent pour la règle 4 et pour dire un
+    sous-ensemble vide (voir `plan_with_grain`) ; toutes par défaut.
     """
     plan = SplitPlan(split_by=split_by, seed=int(seed), ratios=dict(ratios))
     plan.group_of_frame = dict(group_of_frame)
 
     images_per_group: Counter = Counter()
+    primary_per_group: Counter = Counter()
     for frame in frames:
         images_per_group[group_of_frame[frame.key]] += 1
+        if primary_keys is None or frame.key in primary_keys:
+            primary_per_group[group_of_frame[frame.key]] += 1
     all_groups = sorted(images_per_group)
 
     # 1. Règle NA - groupes non intégralement identifiés : train, sans appel,
@@ -1074,6 +1463,62 @@ def plan_splits(
         taken[best] += images_per_group[group]
         seen_classes[best].update(classes_of_group.get(group, ()))
 
+    def identified_train_groups() -> List[str]:
+        return sorted(
+            (g for g, s in plan.split_of_group.items()
+             if s == SPLIT_TRAIN and g not in na_groups and primary_per_group[g] > 0),
+            key=lambda g: (primary_per_group[g], g),
+        )
+
+    # 3. L'entraînement n'est jamais vide d'images utilisables. Les groupes NA
+    # y sont d'office, mais YOLO retire toute image portant un poisson non
+    # identifié : un entraînement fait des seuls groupes NA sortait vide en
+    # YOLO (recette du 29/11, le seul poisson validé partait en validation).
+    # Un groupe identifié revient alors en entraînement, pris au
+    # sous-ensemble le plus fourni ; un groupe figé par un rejeu ne bouge pas.
+    if not identified_train_groups():
+        population = Counter(plan.split_of_group[g] for g in all_groups if primary_per_group[g] > 0)
+        candidates = sorted(
+            (g for g, s in plan.split_of_group.items()
+             if s != SPLIT_TRAIN and g not in na_groups and g not in replayed
+             and primary_per_group[g] > 0),
+            # Le sous-ensemble le plus peuplé d'abord, puis le plus petit
+            # groupe ; à égalité, le test cède avant la validation.
+            key=lambda g: (-population[plan.split_of_group[g]], primary_per_group[g],
+                           -SPLIT_NAMES.index(plan.split_of_group[g]), g),
+        )
+        if candidates:
+            group = candidates[0]
+            origin = plan.split_of_group[group]
+            plan.split_of_group[group] = SPLIT_TRAIN
+            taken[origin] -= images_per_group[group]
+            taken[SPLIT_TRAIN] += images_per_group[group]
+            plan.filled.append({"group": group, "from": origin, "to": SPLIT_TRAIN})
+
+    # Images qui remplissent un sous-ensemble (toutes, sauf `primary_keys`).
+    filled_by: Counter = Counter()
+    for group, split in plan.split_of_group.items():
+        filled_by[split] += primary_per_group[group]
+
+    if fill_empty:
+        # Validation puis test : un sous-ensemble vide reçoit le plus petit
+        # groupe identifié d'entraînement, s'il en reste un autre identifié en
+        # entraînement (un entraînement de seuls groupes NA serait vide en
+        # YOLO). La règle NA n'est jamais rouverte (groupes NA exclus).
+        for split in (SPLIT_VAL, SPLIT_TEST):
+            if filled_by[split] > 0:
+                continue
+            movable = identified_train_groups()
+            if len(movable) <= 1:
+                continue
+            group = movable[0]
+            plan.split_of_group[group] = split
+            taken[SPLIT_TRAIN] -= images_per_group[group]
+            taken[split] += images_per_group[group]
+            filled_by[SPLIT_TRAIN] -= primary_per_group[group]
+            filled_by[split] += primary_per_group[group]
+            plan.filled.append({"group": group, "from": SPLIT_TRAIN, "to": split})
+
     assert_no_group_leak(
         [(group, split) for group, split in plan.split_of_group.items()],
         context="plan de split",
@@ -1081,20 +1526,170 @@ def plan_splits(
     return plan
 
 
+def _frame_outside_video(media: Optional[MediaAsset], frame_index: int) -> bool:
+    """Index hors du fichier vidéo : aucune image à en tirer."""
+    return frame_index < 0 or bool(
+        media is not None and media.frame_count and frame_index >= media.frame_count
+    )
+
+
+def _event_frames_to_plan(
+    events: Sequence[Dict[str, Any]],
+    frames: Sequence[ExportFrame],
+    media_by_id: Dict[str, MediaAsset],
+) -> Tuple[Dict[str, ExportFrame], Dict[str, List[Tuple[int, int]]]]:
+    """Images d'événement à découper avec les images de piste.
+
+    Rend `(frames d'événement hors des images de piste, par clé ; intervalles
+    d'événement par média)`. Ces frames entrent dans le plan de découpage
+    comme les autres : même groupe que leurs voisines de la même vidéo, donc
+    même sous-ensemble. Les intervalles s'ajoutent aux étendues de piste pour
+    que les blocs ne coupent jamais un événement entre deux sous-ensembles.
+    Un événement d'une piste sans aucun échantillon exporté est écarté plus
+    loin (`piste_absente_de_l_export`) : son image n'est pas planifiée.
+    """
+    planned = {frame.key for frame in frames}
+    sampled_tracks = {sample.track_id for frame in frames for sample in frame.annotations}
+    out: Dict[str, ExportFrame] = {}
+    spans: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
+    for event in events:
+        if event.get("track_id") and event["track_id"] not in sampled_tracks:
+            continue
+        media_id = event["media_id"]
+        media = media_by_id.get(media_id)
+        start, end = int(event["frame_start"]), int(event["frame_end"])
+        if end > start:
+            spans[media_id].append((start, end))
+        for index in sorted({start, end}):
+            if _frame_outside_video(media, index):
+                continue
+            frame = ExportFrame(media_id=media_id, frame_index=index, media_type="video")
+            if frame.key not in planned:
+                out.setdefault(frame.key, frame)
+    ordered = sorted(out.values(), key=lambda f: (f.media_id, f.frame_index))
+    return {frame.key: frame for frame in ordered}, dict(spans)
+
+
+@dataclass
+class TrackingPlanInputs:
+    """Ce que le découpage du jeu de suivi planifie (`tracking_plan_inputs`)."""
+
+    frames: List[ExportFrame]
+    stride_dropped: List[Dict[str, Any]]
+    tracks_by_id: Dict[str, Track]
+    media_by_id: Dict[str, MediaAsset]
+    events: List[Dict[str, Any]]
+    event_frames: Dict[str, ExportFrame]
+    planned_frames: List[ExportFrame]
+    spans_by_media: Dict[str, List[Tuple[int, int]]]
+    guard_frames_by_media: Dict[str, int]
+
+
+def guard_frames(media: Optional[MediaAsset], guard_s: float) -> int:
+    """Écart de garde en images pour cette vidéo (0 sans garde demandée)."""
+    if not guard_s or guard_s <= 0:
+        return 0
+    fps = float(media.fps) if media is not None and media.fps else GUARD_FALLBACK_FPS
+    return max(1, int(-(-guard_s * fps // 1)))
+
+
+def _merged(spans: Iterable[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    out: List[Tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if out and start <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], end))
+        else:
+            out.append((start, end))
+    return out
+
+
+def tracking_plan_inputs(
+    session: Session,
+    project_ids: Optional[List[str]] = None,
+    *,
+    media_ids: Optional[List[str]] = None,
+    frame_stride: int = 1,
+    exclusions: Optional[ExportExclusions] = None,
+    event_exclusions: Optional[ExportExclusions] = None,
+    neighbour_guard_s: float = 0.0,
+) -> TrackingPlanInputs:
+    """Images, pistes, événements et étendues indivisibles du jeu de suivi.
+
+    Une seule préparation pour l'export de suivi et pour le jeu broutage, qui
+    doit connaître les groupes de découpage avant d'écrire la moindre image :
+    deux copies de cette règle finiraient par donner deux découpages.
+
+    Les événements sont lus AVANT le découpage : l'image d'un événement hors
+    des images de piste est planifiée avec elles (même groupe, même
+    sous-ensemble). Sinon elle sortait sans sous-ensemble et l'événement
+    d'une vidéo de test pouvait finir en entraînement.
+
+    `neighbour_guard_s` > 0 : chaque image planifiée est élargie de la moitié
+    de cette garde (arrondie au-dessus) de part et d'autre, et les étendues
+    fusionnées. Un bloc ne se coupe alors que là où deux images voisines sont
+    séparées de plus de la garde : deux images presque identiques ne finissent
+    jamais dans deux sous-ensembles différents.
+    """
+    frames, tracks_by_id, media_by_id = export_tracking.collect_track_frames(
+        session, project_ids, media_ids=media_ids, exclusions=exclusions,
+    )
+    frames, stride_dropped = apply_frame_stride(frames, frame_stride)
+    for frame in frames:
+        frame.annotations.sort(key=lambda s: s.id)
+
+    spans_by_media: Dict[str, List[Tuple[int, int]]] = defaultdict(list)
+    for track in tracks_by_id.values():
+        spans_by_media[track.media_id].append(
+            (int(track.first_frame or 0), int(track.last_frame or 0))
+        )
+    events, _event_media, _event_tracks = export_behavior.collect_events(
+        session, project_ids, media_ids=media_ids, exclusions=event_exclusions,
+    )
+    event_frames, event_spans = _event_frames_to_plan(events, frames, media_by_id)
+    for media_id, spans in event_spans.items():
+        spans_by_media[media_id].extend(spans)
+    planned_frames = list(frames) + list(event_frames.values())
+
+    guards: Dict[str, int] = {}
+    if neighbour_guard_s and neighbour_guard_s > 0:
+        for frame in planned_frames:
+            if frame.media_id not in guards:
+                guards[frame.media_id] = guard_frames(
+                    media_by_id.get(frame.media_id), neighbour_guard_s,
+                )
+            half = -(-guards[frame.media_id] // 2)
+            spans_by_media[frame.media_id].append(
+                (int(frame.frame_index) - half, int(frame.frame_index) + half)
+            )
+        spans_by_media = defaultdict(list, {
+            media_id: _merged(spans) for media_id, spans in spans_by_media.items()
+        })
+    return TrackingPlanInputs(
+        frames=frames, stride_dropped=stride_dropped, tracks_by_id=tracks_by_id,
+        media_by_id=media_by_id, events=events, event_frames=event_frames,
+        planned_frames=planned_frames, spans_by_media=spans_by_media,
+        guard_frames_by_media=guards,
+    )
+
+
 def assert_written_layout_matches_plan(
     staging: Path,
     images: Sequence[Dict[str, Any]],
     split_plan: SplitPlan,
+    *,
+    directory: str = "images",
 ) -> None:
     """Anti-fuite sur les fichiers **présents sur le disque**, pas sur le plan.
 
-    On relit `images/<split>/<nom>.jpg`, on remonte de chaque fichier à sa
-    frame puis à son groupe via le plan, et on vérifie trois choses : le
-    dossier de split correspond bien à ce que le plan a décidé, aucun groupe
-    n'a d'images dans deux dossiers de split, et l'ensemble écrit est
-    exactement l'ensemble planifié (ni fichier orphelin, ni image manquante).
+    On relit `<directory>/<split>/<nom>.jpg` (`images/` par défaut,
+    `event_images/` pour les images d'événement), on remonte de chaque
+    fichier à sa frame puis à son groupe via le plan, et on vérifie trois
+    choses : le dossier de split correspond bien à ce que le plan a décidé,
+    aucun groupe n'a d'images dans deux dossiers de split, et l'ensemble
+    écrit est exactement l'ensemble planifié (ni fichier orphelin, ni image
+    manquante). `file_name` de chaque image est relatif à `directory`.
     """
-    root = Path(staging) / "images"
+    root = Path(staging) / directory
     planned = {image["file_name"]: image for image in images}
     written_pairs: List[Tuple[str, str]] = []
     written_names: Set[str] = set()
@@ -1105,30 +1700,30 @@ def assert_written_layout_matches_plan(
         written_names.add(rel)
         if not name or split not in SPLIT_NAMES:
             raise ExportIntegrityError(
-                f"images/{rel} n'est pas dans un dossier de split connu "
+                f"{directory}/{rel} n'est pas dans un dossier de split connu "
                 f"({', '.join(SPLIT_NAMES)})"
             )
         group = split_plan.group_of_frame.get(Path(name).stem)
         if group is None:
             raise ExportIntegrityError(
-                f"images/{rel} n'appartient à aucune frame planifiée - fichier "
+                f"{directory}/{rel} n'appartient à aucune frame planifiée - fichier "
                 "étranger dans le dossier d'export"
             )
         expected = split_plan.split_of_group.get(group)
         if expected != split:
             raise ExportIntegrityError(
-                f"images/{rel} écrite dans '{split}' alors que le groupe "
+                f"{directory}/{rel} écrite dans '{split}' alors que le groupe "
                 f"{group} est affecté à '{expected}'"
             )
         written_pairs.append((group, split))
 
-    assert_no_group_leak(written_pairs, context="images écrites sur disque")
+    assert_no_group_leak(written_pairs, context=f"{directory} écrites sur disque")
 
     missing = sorted(set(planned) - written_names)
     extra = sorted(written_names - set(planned))
     if missing or extra:
         raise ExportIntegrityError(
-            "Le contenu de images/ ne correspond pas au plan - "
+            f"Le contenu de {directory}/ ne correspond pas au plan - "
             f"{len(missing)} manquante(s) {missing[:5]}, "
             f"{len(extra)} en trop {extra[:5]}"
         )
@@ -1295,8 +1890,20 @@ def export_dataset(
     strict_grouping: Optional[float] = DEFAULT_STRICT_GROUPING,
     ava_hz: float = export_behavior.DEFAULT_AVA_HZ,
     ava_max_gap_s: float = export_behavior.DEFAULT_AVA_MAX_GAP_S,
+    progress=None,
+    observation_events: bool = False,
+    neighbour_guard_s: float = 0.0,
 ) -> ExportResult:
     """Produit un dataset versionné sous `output_root`.
+
+    `progress(fait, total)` est appelé à chaque image écrite (détection et
+    suivi). `neighbour_guard_s` (suivi seulement) : écart minimal, en
+    secondes, entre deux images d'une même prise rangées dans deux
+    sous-ensembles différents (`tracking_plan_inputs`) ; 0 garde la règle
+    historique (les blocs ne coupent ni une piste ni un événement). `observation_events` est gardé pour les appelants existants mais
+    ne change plus rien : le jeu de suivi porte toujours les événements posés
+    sur la fiche d'un poisson sans piste (`fish_events` et anciens drapeaux),
+    lus une seule fois avec ceux des pistes.
 
     `split_by` n'a **pas** de valeur par défaut : choisir le grain du split est
     une décision scientifique (média, session, site), pas un réglage qu'on
@@ -1315,9 +1922,10 @@ def export_dataset(
     telle qu'elle était **avant** cet export ; sur une base vivante, il change
     d'un export à l'autre - c'est normal, et c'est écrit.
     """
-    if split_by not in SPLIT_BY_VALUES:
+    if split_by not in SPLIT_BY_VALUES + SESSION_SPLIT_VALUES:
         raise ValueError(
-            f"split_by doit valoir l'un de {SPLIT_BY_VALUES} - reçu {split_by!r}"
+            f"split_by doit valoir l'un de {SPLIT_BY_VALUES + SESSION_SPLIT_VALUES} "
+            f"- reçu {split_by!r}"
         )
     if taxonomy_rank not in TAXONOMY_RANKS:
         raise ValueError(f"Rang inconnu : {taxonomy_rank!r}")
@@ -1420,6 +2028,10 @@ def export_dataset(
             produced=produced,
             ava_hz=ava_hz,
             ava_max_gap_s=ava_max_gap_s,
+            **({"progress": progress} if builder is not _build_behavior else {}),
+            **({"observation_events": True} if builder is _build_tracking and observation_events else {}),
+            **({"neighbour_guard_s": float(neighbour_guard_s)}
+               if builder is _build_tracking and neighbour_guard_s else {}),
         )
     except Exception:
         shutil.rmtree(staging, ignore_errors=True)
@@ -1482,6 +2094,7 @@ def _build(
     # pipelines partagent une seule signature d'appel.
     ava_hz: float = export_behavior.DEFAULT_AVA_HZ,
     ava_max_gap_s: float = export_behavior.DEFAULT_AVA_MAX_GAP_S,
+    progress=None,
 ) -> ExportResult:
     exclusions = ExportExclusions()
     default_rectifier = load_left_rectifier() if rectify_images else None
@@ -1507,52 +2120,40 @@ def _build(
     )
 
     # 3. Groupes, règle NA, split.
-    cache: Dict[str, str] = {}
-    degraded: Dict[str, str] = {}
-    group_of_frame = {
-        frame.key: group_key_for_frame(session, frame, split_by, cache, degraded=degraded)
-        for frame in frames
-    }
-    degraded_groups = grouping_degradation(
-        split_by, {frame.media_id for frame in frames}, degraded, group_of_frame,
-        strict_grouping=strict_grouping,
-    )
-    classes_of_group: Dict[str, Set[str]] = defaultdict(set)
-    na_groups: Set[str] = set()
-    na_frames: List[Dict[str, Any]] = []
-    for frame in frames:
-        group = group_of_frame[frame.key]
-        unknown = [
-            ann for ann in frame.annotations
-            if plan.class_of_annotation.get(ann.id) is None
-        ]
-        for ann in frame.annotations:
-            name = plan.class_of_annotation.get(ann.id)
-            if name is not None:
-                classes_of_group[group].add(name)
-        if unknown:
-            na_groups.add(group)
-            na_frames.append({
-                "export_key": frame.key,
-                "media_id": frame.media_id,
-                "frame_index": frame.frame_index,
-                "unidentified_annotation_ids": sorted(a.id for a in unknown),
-                "annotation_count": len(frame.annotations),
-            })
+    def classify(group_of_frame: Dict[str, str]):
+        classes_of_group: Dict[str, Set[str]] = defaultdict(set)
+        na_groups: Set[str] = set()
+        na_frames: List[Dict[str, Any]] = []
+        for frame in frames:
+            group = group_of_frame[frame.key]
+            unknown = [
+                ann for ann in frame.annotations
+                if plan.class_of_annotation.get(ann.id) is None
+            ]
+            for ann in frame.annotations:
+                name = plan.class_of_annotation.get(ann.id)
+                if name is not None:
+                    classes_of_group[group].add(name)
+            if unknown:
+                na_groups.add(group)
+                na_frames.append({
+                    "export_key": frame.key,
+                    "media_id": frame.media_id,
+                    "frame_index": frame.frame_index,
+                    "unidentified_annotation_ids": sorted(a.id for a in unknown),
+                    "annotation_count": len(frame.annotations),
+                })
+        return classes_of_group, na_groups, na_frames
 
     replay = load_replay_splits(replay_splits) if replay_splits else None
     class_weight = {name: plan.stats[name]["instances"] for name in plan.names}
-    split_plan = plan_splits(
-        frames,
-        group_of_frame,
-        split_by=split_by,
-        seed=seed,
-        ratios=ratios,
-        classes_of_group=classes_of_group,
-        class_weight=class_weight,
-        na_groups=na_groups,
-        replay=replay,
+    (
+        group_of_frame, degraded_groups, classes_of_group, na_groups, na_frames, split_plan,
+    ) = plan_with_grain(
+        session, frames, split_by, classify=classify, seed=seed, ratios=ratios,
+        class_weight=class_weight, replay=replay, strict_grouping=strict_grouping,
     )
+    split_by = split_plan.split_by
 
     # 4. Matérialisation des images (l'ordre fixe rend l'export reproductible).
     images: List[Dict[str, Any]] = []
@@ -1565,18 +2166,21 @@ def _build(
     # défaut d'annotation. Comptés à part plutôt que passés sous silence.
     rounding_clamped = 0
 
-    for frame in frames:
+    for done, frame in enumerate(frames, start=1):
+        if progress is not None:
+            progress(done, len(frames))
         split = split_plan.split_of_frame(frame.key)
         rel_name = f"{split}/{frame.file_name}"
+        frame_transform = _frame_rectifier(
+            session,
+            frame,
+            enabled=rectify_images,
+            default_rectifier=default_rectifier,
+            cache=rectifier_cache,
+        )
         dims = materialize_frame_image(
             session, frame, staging / "images" / split / frame.file_name,
-            transform=_frame_rectifier(
-                session,
-                frame,
-                enabled=rectify_images,
-                default_rectifier=default_rectifier,
-                cache=rectifier_cache,
-            ),
+            transform=frame_transform,
             exclusions=exclusions,
         )
         if dims is None:
@@ -1624,8 +2228,19 @@ def _build(
             cx, cy = (box_x + abs_w / 2) / width, (box_y + abs_h / 2) / height
             box_w, box_h = abs_w / width, abs_h / height
             cls_name = plan.class_of_annotation.get(ann.id)
+            # Points A et B de la mesure, dans l'espace de l'image exportée
+            # (keypoints COCO, vue gauche) ; vides sans points gardés.
+            points_read = mpoints.stored_points(
+                ann.measurement_mm, getattr(ann, "measurement_points_json", None))
+            keypoints = mpoints.left_keypoints(
+                points_read["points"], frame.image_space or IMAGE_SPACE_RAW,
+                image_size=(width, height),
+                calibration_sha256=str(getattr(frame_transform, "calibration_sha256", "") or ""),
+                matrices_loader=getattr(frame_transform, "matrices", None),
+            )
             boxes.append({
                 "id": len(boxes) + 1,
+                **mpoints.coco_fields(keypoints),
                 "image_id": image_id,
                 "split": split,
                 "class_name": cls_name,
@@ -1641,6 +2256,9 @@ def _build(
                     "author": ann.author,
                     "confidence": ann.confidence,
                     "measurement_mm": ann.measurement_mm,
+                    # stored, not_stored (longueur d'avant le 07/12/2026)
+                    # ou other_length ; vide sans longueur.
+                    "measurement_points_status": points_read["status"],
                     "position_mm": {
                         "x": ann.position_x_mm,
                         "y": ann.position_y_mm,
@@ -1652,6 +2270,10 @@ def _build(
                         ann, "model_conf_threshold", None,
                     ),
                     "identified": _has_authoritative_identification(ann, session),
+                    # Lisible : identifié, à identifier ou non identifiable.
+                    "identification_state": identification_state(
+                        ann, authoritative=_has_authoritative_identification(ann, session),
+                    ),
                     "identification_status": getattr(ann, "identification_status", None),
                     "family_is_na": getattr(ann, "family_is_na", None),
                     "genus_is_na": getattr(ann, "genus_is_na", None),
@@ -1748,6 +2370,8 @@ def _build(
         ),
         "image_count": len(yolo_images) if fmt == FORMAT_YOLO else len(images),
         "coco_annotation_count": len(boxes),
+        # Images sorties brutes faute de calibration (vu dans le résultat).
+        "uncalibrated_media": uncalibrated_media(session, rectifier_cache),
         "coco_image_count": len(images),
         "ignored_annotation_count": len(boxes) - identified_count,
         "coordinate_frame": space_summary,
@@ -2034,7 +2658,9 @@ def _seal_export(
         # plutôt que de laisser deux dossiers concurrents.
         log.info("Export identique déjà présent, remplacé : %s", final_dir)
         shutil.rmtree(final_dir)
-    staging.rename(final_dir)
+    # Windows peut tenir un instant les fichiers tout juste écrits (antivirus,
+    # indexation, synchronisation) : renommage réessayé, voir rename_retry.
+    rename_with_retry(staging, final_dir)
     produced["final_dir"] = final_dir
     _write_json(final_dir / MANIFEST_NAME, manifest)
     manifest_sha = sha256_file(final_dir / MANIFEST_NAME)
@@ -2089,6 +2715,9 @@ def _build_tracking(
     produced: Dict[str, Path],
     ava_hz: float = export_behavior.DEFAULT_AVA_HZ,
     ava_max_gap_s: float = export_behavior.DEFAULT_AVA_MAX_GAP_S,
+    progress=None,
+    observation_events: bool = False,
+    neighbour_guard_s: float = 0.0,
 ) -> ExportResult:
     """Dataset de suivi : `coco_vid.json`, et `mot/` quand le format le demande.
 
@@ -2107,13 +2736,18 @@ def _build_tracking(
             "(image_space='raw'), les boîtes de suivi ont été tracées en rectifié."
         )
 
-    # 1. Collecte + décimation.
-    frames, tracks_by_id, media_by_id = export_tracking.collect_track_frames(
-        session, project_ids, media_ids=media_ids, exclusions=exclusions,
+    # 1. Collecte + décimation, événements et étendues à ne pas couper : la
+    # même préparation que celle du jeu broutage (`tracking_plan_inputs`).
+    event_exclusions = ExportExclusions()
+    inputs = tracking_plan_inputs(
+        session, project_ids, media_ids=media_ids, frame_stride=frame_stride,
+        exclusions=exclusions, event_exclusions=event_exclusions,
+        neighbour_guard_s=neighbour_guard_s,
     )
-    frames, stride_dropped = apply_frame_stride(frames, frame_stride)
-    for frame in frames:
-        frame.annotations.sort(key=lambda s: s.id)
+    frames = inputs.frames
+    stride_dropped = inputs.stride_dropped
+    tracks_by_id = inputs.tracks_by_id
+    media_by_id = inputs.media_by_id
 
     # 2. Classes depuis les pistes, avec la class-map du noyau.
     track_taxa = resolve_track_taxa(session, tracks_by_id.values())
@@ -2124,45 +2758,52 @@ def _build_tracking(
     )
     instance_of_track = export_tracking.instance_ids(tracks_by_id.values())
 
-    # 3. Groupes, règle NA, split - un média entier d'un seul côté du découpage.
-    cache: Dict[str, str] = {}
-    degraded: Dict[str, str] = {}
-    group_of_frame = {
-        frame.key: group_key_for_frame(session, frame, split_by, cache, degraded=degraded)
-        for frame in frames
-    }
-    degraded_groups = grouping_degradation(
-        split_by, {frame.media_id for frame in frames}, degraded, group_of_frame,
-        strict_grouping=strict_grouping,
-    )
-    group_of_media = {
-        frame.media_id: group_of_frame[frame.key] for frame in frames
-    }
-    classes_of_group: Dict[str, Set[str]] = defaultdict(set)
-    na_groups: Set[str] = set()
-    na_tracks: List[Dict[str, Any]] = []
-    for track in tracks_by_id.values():
-        group = group_of_media.get(track.media_id)
-        if group is None:
-            continue
-        name = plan.class_of_annotation.get(track.id)
-        if name is None:
-            na_groups.add(group)
-            na_tracks.append({
-                "track_id": track.id,
-                "media_id": track.media_id,
-                "instance_id": instance_of_track.get(track.id),
-            })
-        else:
-            classes_of_group[group].add(name)
+    # 3. Groupes, règle NA, split - une piste entière d'un seul côté du
+    # découpage (les blocs ne coupent jamais une piste), et l'image d'un
+    # événement planifiée avec les images de piste (`tracking_plan_inputs`).
+    spans_by_media = inputs.spans_by_media
+    collected_events = inputs.events
+    event_frames = inputs.event_frames
+    planned_frames = inputs.planned_frames
+
+    def classify(group_of_frame: Dict[str, str]):
+        classes_of_group: Dict[str, Set[str]] = defaultdict(set)
+        na_groups: Set[str] = set()
+        na_tracks: List[Dict[str, Any]] = []
+        seen: Set[str] = set()
+        for frame in frames:
+            group = group_of_frame[frame.key]
+            for sample in frame.annotations:
+                track = tracks_by_id.get(sample.track_id)
+                if track is None:
+                    continue
+                name = plan.class_of_annotation.get(track.id)
+                if name is None:
+                    na_groups.add(group)
+                    if track.id not in seen:
+                        seen.add(track.id)
+                        na_tracks.append({
+                            "track_id": track.id,
+                            "media_id": track.media_id,
+                            "instance_id": instance_of_track.get(track.id),
+                        })
+                else:
+                    classes_of_group[group].add(name)
+        return classes_of_group, na_groups, na_tracks
 
     replay = load_replay_splits(replay_splits) if replay_splits else None
     class_weight = {name: plan.stats[name]["instances"] for name in plan.names}
-    split_plan = plan_splits(
-        frames, group_of_frame, split_by=split_by, seed=seed, ratios=ratios,
-        classes_of_group=classes_of_group, class_weight=class_weight,
-        na_groups=na_groups, replay=replay,
+    (
+        group_of_frame, degraded_groups, classes_of_group, na_groups, na_tracks, split_plan,
+    ) = plan_with_grain(
+        session, planned_frames, split_by, classify=classify, seed=seed, ratios=ratios,
+        class_weight=class_weight, replay=replay, strict_grouping=strict_grouping,
+        spans_by_media=spans_by_media,
+        # Avec des pistes, ce sont leurs images qui remplissent un
+        # sous-ensemble ; sans piste, les images d'événement.
+        primary_keys={frame.key for frame in (frames or planned_frames)},
     )
+    split_by = split_plan.split_by
 
     # 4. Matérialisation des images (ordre fixe = export reproductible).
     images: List[Dict[str, Any]] = []
@@ -2171,7 +2812,9 @@ def _build_tracking(
     clamped_boxes = 0
     unreadable_samples = 0
 
-    for frame in frames:
+    for done, frame in enumerate(frames, start=1):
+        if progress is not None:
+            progress(done, len(frames))
         split = split_plan.split_of_frame(frame.key)
         dims = materialize_frame_image(
             session, frame, staging / "images" / split / frame.file_name,
@@ -2305,36 +2948,47 @@ def _build_tracking(
     ]
 
     # Les actions sont exportées avec leur frame exacte. Une frame absente du
-    # suivi échantillonné est copiée à part : aucune boîte n'est inventée et
-    # les images non annotées ne deviennent pas des négatifs dans MOT.
-    event_exclusions = ExportExclusions()
-    collected_events, _event_media, _event_tracks = export_behavior.collect_events(
-        session, project_ids, media_ids=media_ids, exclusions=event_exclusions,
-    )
+    # suivi échantillonné est copiée à part (`event_images/<split>/`) : aucune
+    # boîte n'est inventée et les images non annotées ne deviennent pas des
+    # négatifs dans MOT. Son sous-ensemble est celui que le plan lui a donné.
     type_rows, _action_ids = export_behavior.active_action_table(
         session, {event["event_type"] for event in collected_events},
     )
     event_image_cache = {
         (image["media_id"], image["frame_index"]): {
             "image_id": image["id"], "file_name": "images/" + image["file_name"],
+            "split": image["split"], "event_image_id": None,
         }
         for image in images
     }
-    extra_event_images = []
+    event_images: List[Dict[str, Any]] = []
     missing_event_images = []
 
     def resolve_event_image(media_id, frame_index):
         key = (media_id, frame_index)
         if key not in event_image_cache:
-            media = media_by_id[media_id]
-            if frame_index < 0 or (media.frame_count and frame_index >= media.frame_count):
-                event_image_cache[key] = {"image_id": None, "file_name": None}
+            media = media_by_id.get(media_id) or session.get(MediaAsset, media_id)
+            if _frame_outside_video(media, frame_index):
+                event_image_cache[key] = {"image_id": None, "file_name": None,
+                                          "split": None, "event_image_id": None}
                 missing_event_images.append({
                     "media_id": media_id, "frame_index": frame_index, "reason": "hors_video",
                 })
                 return event_image_cache[key]
-            event_frame = ExportFrame(media_id=media_id, frame_index=frame_index, media_type="video")
-            relative = "event_images/" + event_frame.file_name
+            event_frame = event_frames.get(f"{media_id}_{frame_index}") or ExportFrame(
+                media_id=media_id, frame_index=frame_index, media_type="video",
+            )
+            # Une image de piste planifiée mais illisible garde son groupe.
+            group = split_plan.group_of_frame.get(event_frame.key)
+            if group is None:
+                # Toute image d'événement est planifiée avant d'être écrite :
+                # une image sans groupe sortirait sans sous-ensemble.
+                raise ExportIntegrityError(
+                    f"Image d'événement {media_id} frame {frame_index} absente du plan "
+                    "de découpage : elle n'appartiendrait à aucun sous-ensemble"
+                )
+            split = split_plan.split_of_group[group]
+            relative = f"{EVENT_IMAGES_DIR}/{split}/{event_frame.file_name}"
             dims = materialize_frame_image(
                 session, event_frame, staging / relative,
                 transform=_frame_rectifier(
@@ -2343,9 +2997,27 @@ def _build_tracking(
                     assume_rectified=True,
                 ),
             )
-            event_image_cache[key] = {"image_id": None, "file_name": relative if dims else None}
+            event_image_cache[key] = {"image_id": None, "file_name": relative if dims else None,
+                                      "split": split, "event_image_id": None}
             if dims:
-                extra_event_images.append(relative)
+                width, height = dims
+                event_image_id = len(images) + len(event_images) + 1
+                event_image_cache[key]["event_image_id"] = event_image_id
+                event_images.append({
+                    # Numérotés à la suite de `images` : jamais deux images
+                    # du même jeu sous le même identifiant.
+                    "id": event_image_id,
+                    "file_name": relative,
+                    "width": width,
+                    "height": height,
+                    "split": split,
+                    "group": group,
+                    "media_id": media_id,
+                    "video_id": video_id_of_media.get(media_id),
+                    "frame_index": frame_index,
+                    "frame_id": frame_index,
+                    "event_ids": [],
+                })
             else:
                 missing_event_images.append({"media_id": media_id, "frame_index": frame_index})
         return event_image_cache[key]
@@ -2353,25 +3025,65 @@ def _build_tracking(
     track_events, track_event_types = export_tracking.build_track_events(
         collected_events, tracks_payload, type_rows,
         resolve_image=resolve_event_image, exclusions=event_exclusions,
+        video_id_of_media=video_id_of_media,
     )
+    extra_event_images = [image["file_name"] for image in event_images]
+    event_image_of_id = {image["id"]: image for image in event_images}
+    for event in track_events:
+        for field_name in ("start_event_image_id", "end_event_image_id"):
+            image = event_image_of_id.get(event.get(field_name))
+            if image is not None and event["id"] not in image["event_ids"]:
+                image["event_ids"].append(event["id"])
+    assert_written_layout_matches_plan(
+        staging, [
+            {**image, "file_name": image["file_name"].split("/", 1)[1]}
+            for image in event_images
+        ],
+        split_plan, directory=EVENT_IMAGES_DIR,
+    )
+    assert_no_group_leak(
+        [(image["group"], image["split"]) for image in list(images) + event_images],
+        context="images de piste et images d'événement",
+    )
+    events_by_split = Counter(event.get("split") for event in track_events)
+    # Les événements posés sur la fiche d'un poisson (sans piste) viennent de
+    # la même lecture que ceux des pistes (`collect_events`) : une seule
+    # source, un seul identifiant par événement, aucun doublon. Le
+    # paramètre `observation_events` n'ajoute plus rien.
     event_report = {
         "schema": export_tracking.EVENT_SCHEMA,
-        "source_table": "temporal_events",
+        # Tables réellement lues, puis ce qui en sort vraiment.
+        "source_table": export_behavior.EVENT_SOURCE_TABLE_TEXT,
+        "by_source_table": dict(sorted(Counter(
+            event["source_table"] for event in track_events
+        ).items())),
+        "by_form": dict(sorted(Counter(
+            event.get("form", export_tracking.FORM_TRACK) for event in track_events
+        ).items())),
         "file": export_tracking.TRACK_EVENTS_NAME,
         "count": len(track_events),
         "by_type": dict(sorted(Counter(event["event_type"] for event in track_events).items())),
         "by_source": dict(sorted(Counter(event["source"] or "unknown" for event in track_events).items())),
         "additional_image_count": len(extra_event_images),
+        "additional_images_dir": EVENT_IMAGES_DIR,
         "missing_images": missing_event_images,
+        "split_rule": EVENT_SPLIT_RULE,
+        "by_split": {name: events_by_split.get(name, 0) for name in SPLIT_NAMES},
+        # Événement sans image (instant hors de la vidéo) : sans sous-ensemble.
+        "without_split": events_by_split.get(None, 0),
         "exclusions": event_exclusions.as_dict(),
     }
 
     # 6. Écriture.
     identified_count = sum(1 for box in boxes if box["class_name"] is not None)
     class_payload = _class_payload(plan, images, boxes)
-    composition = _split_composition(images, boxes, split_plan)
+    composition = _split_composition(
+        images, boxes, split_plan, event_images=event_images, events=track_events,
+    )
     assert_val_test_fully_identified(composition, context=f"rang {taxonomy_rank}")
-    split_payload = _splits_payload(split_plan, images, session, composition=composition)
+    split_payload = _splits_payload(
+        split_plan, list(images) + event_images, session, composition=composition,
+    )
     _write_json(staging / SPLITS_NAME, split_payload)
 
     export_tracking.write_coco_vid(
@@ -2382,6 +3094,7 @@ def _build_tracking(
         created_at=stamp.isoformat(timespec="seconds"), year=stamp.year,
         events=track_events, event_types=track_event_types,
         excluded_events=event_exclusions.rows(),
+        event_images=event_images,
     )
     mot_info: Dict[str, Any] = {}
     if fmt == FORMAT_MOT:
@@ -2422,6 +3135,7 @@ def _build_tracking(
         "image_count": len(images),
         "video_count": len(videos),
         "track_count": len(tracks_payload),
+        "uncalibrated_media": uncalibrated_media(session, rectifier_cache),
         "events": event_report,
         "ignored_annotation_count": len(boxes) - identified_count,
         "coordinate_frame": space_summary,
@@ -2459,7 +3173,7 @@ def _build_tracking(
     }
     _write_json(staging / REPORT_NAME, report)
 
-    exported_media = {image["media_id"] for image in images}
+    exported_media = {image["media_id"] for image in list(images) + event_images}
     covered_sessions = (
         _mark_sessions_exported(session, exported_media)
         if mark_sessions_exported else []
@@ -2530,6 +3244,7 @@ def _build_tracking(
             "new_group_count": len(split_plan.new_groups),
             "degraded_groups": degraded_groups,
             "groups_file": SPLITS_NAME,
+            "event_rule": EVENT_SPLIT_RULE,
         },
         "class_stats": class_payload,
         "exclusions": {
@@ -2713,6 +3428,7 @@ def _build_behavior(
     _write_json(staging / SPLITS_NAME, split_payload)
 
     by_source = dict(sorted(Counter(row["source"] for row in events).items()))
+    by_table = dict(sorted(Counter(row["origin"] for row in events).items()))
     metrics = export_behavior.events_metrics(events)
     report: Dict[str, Any] = {
         "format": fmt,
@@ -2724,6 +3440,7 @@ def _build_behavior(
         "image_count": 0,
         "event_count": len(events),
         "events_by_source": by_source,
+        "events_by_source_table": by_table,
         "media_count": len(event_media),
         "files": written,
         "split": {
@@ -2757,7 +3474,8 @@ def _build_behavior(
         "format": fmt,
         "taxonomy_rank": taxonomy_rank,
         "source": {
-            "table": "temporal_events",
+            "table": export_behavior.EVENT_SOURCE_TABLE_TEXT,
+            "events_by_source_table": by_table,
             "db_snapshot_sha256": db_sha,
             "db_snapshot_wal_checkpointed": wal_checkpointed,
             "filter": {
@@ -2938,23 +3656,36 @@ def _class_payload(
 def _realized_ratios(composition: Dict[str, Dict[str, Any]]) -> Dict[str, float]:
     """Ratios réellement obtenus - ils s'écartent des ratios demandés quand il
     y a trop peu de groupes pour les respecter sans casser un groupe."""
-    total = sum(row["images"] for row in composition.values())
+    # Les images d'événement (jeu de suivi) sont des images du jeu : comptées.
+    per_split = {
+        name: composition[name]["images"] + int(composition[name].get("event_images", 0))
+        for name in SPLIT_NAMES
+    }
+    total = sum(per_split.values())
     if not total:
         return {name: 0.0 for name in SPLIT_NAMES}
-    return {
-        name: round(composition[name]["images"] / total, 4) for name in SPLIT_NAMES
-    }
+    return {name: round(per_split[name] / total, 4) for name in SPLIT_NAMES}
 
 
 def _split_composition(
     images: List[Dict[str, Any]],
     boxes: List[Dict[str, Any]],
     split_plan: SplitPlan,
+    *,
+    event_images: Optional[Sequence[Dict[str, Any]]] = None,
+    events: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Dict[str, Dict[str, Any]]:
-    """Ce que chaque split contient réellement, une fois les images écrites."""
+    """Ce que chaque split contient réellement, une fois les images écrites.
+
+    Jeu de suivi : `event_images` (images d'événement hors des images de
+    piste, `event_images/<split>/`) et `events` (événements portant ce
+    sous-ensemble) s'ajoutent ; `images` reste le compte des images de piste,
+    `groups` et `media` comptent les deux sortes d'images.
+    """
     out: Dict[str, Dict[str, Any]] = {}
     for split in SPLIT_NAMES:
         split_images = [img for img in images if img["split"] == split]
+        split_extra = [img for img in event_images or () if img["split"] == split]
         split_boxes = [box for box in boxes if box["split"] == split]
         classes = Counter(
             box["class_name"] for box in split_boxes if box["class_name"]
@@ -2965,10 +3696,18 @@ def _split_composition(
             "ignored_annotations": sum(
                 1 for box in split_boxes if box["class_name"] is None
             ),
-            "groups": len({img["group"] for img in split_images}),
-            "media": len({img["media_id"] for img in split_images}),
+            "groups": len({img["group"] for img in split_images + split_extra}),
+            "media": len({img["media_id"] for img in split_images + split_extra}),
             "classes": dict(sorted(classes.items())),
         }
+        if event_images is not None:
+            out[split]["event_images"] = len(split_extra)
+        if events is not None:
+            selected = [event for event in events if event.get("split") == split]
+            out[split]["events"] = len(selected)
+            out[split]["event_types"] = dict(sorted(
+                Counter(event["event_type"] for event in selected).items()
+            ))
     return out
 
 
@@ -3009,6 +3748,9 @@ def _splits_payload(
         "media_ids": {name: sorted(media_by_split[name]) for name in SPLIT_NAMES},
         "session_ids": {name: sorted(session_by_split[name]) for name in SPLIT_NAMES},
         "composition": composition,
+        # Grain retenu et pourquoi, graine, proportions, avertissement
+        # (sous-ensemble vide faute d'images). Absent des exports classiques.
+        **({"decision": split_plan.decision} if split_plan.decision else {}),
     }
 
 
@@ -3067,13 +3809,16 @@ def _write_coco(
             "area": box["area"],
             "iscrowd": 0,
             "ignore": 0,
+            "keypoints": box["keypoints"],
+            "num_keypoints": box["num_keypoints"],
             "attributes": box["attributes"],
         }
         for box in boxes
     ]
     _dump(
         staging / "instances_fish.json",
-        [{"id": 1, "name": FISH_CLASS, "supercategory": FISH_CLASS}],
+        [{"id": 1, "name": FISH_CLASS, "supercategory": FISH_CLASS,
+          "keypoints": list(mpoints.COCO_KEYPOINT_NAMES), "skeleton": list(mpoints.COCO_SKELETON)}],
         fish_annotations,
         0,
     )
@@ -3081,14 +3826,17 @@ def _write_coco(
     if plan.rank == RANK_FISH:
         return written
 
+    points_schema = {"keypoints": list(mpoints.COCO_KEYPOINT_NAMES),
+                     "skeleton": list(mpoints.COCO_SKELETON)}
     categories = [
-        {"id": index + 1, "name": name, "supercategory": plan.rank}
+        {"id": index + 1, "name": name, "supercategory": plan.rank, **points_schema}
         for index, name in enumerate(plan.names)
     ]
     categories.append({
         "id": len(plan.names) + 1,
         "name": UNIDENTIFIED_CATEGORY_NAME,
         "supercategory": plan.rank,
+        **points_schema,
         "description": (
             "Poisson observé mais non identifiable à ce rang (ou classe sous le "
             "seuil d'effectif) - annotations marquées ignore=1 / iscrowd=1."
@@ -3108,6 +3856,8 @@ def _write_coco(
             # ignore=1 : zone exclue de la perte et de l'évaluation.
             "iscrowd": 1 if is_ignored else 0,
             "ignore": 1 if is_ignored else 0,
+            "keypoints": box["keypoints"],
+            "num_keypoints": box["num_keypoints"],
             "attributes": box["attributes"],
         })
     _dump(staging / f"instances_{plan.rank}.json", categories, rank_annotations, ignored)

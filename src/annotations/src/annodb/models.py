@@ -62,6 +62,12 @@ class MediaAsset(Base):
     # quelle. Sans ce cache, chaque annotation relisait plusieurs Go de vidéo.
     sha256_size: Mapped[Optional[int]] = mapped_column(Integer)
     sha256_mtime: Mapped[Optional[float]] = mapped_column(Float)
+    # Empreinte rapide (D15, `fingerprint.py`) : l'identité de la vidéo,
+    # comparée à chaque ouverture. Taille et date du fichier au moment du
+    # calcul : tant qu'elles n'ont pas bougé, rien n'est relu.
+    quick_sha256: Mapped[Optional[str]] = mapped_column(String, index=True)
+    quick_size: Mapped[Optional[int]] = mapped_column(Integer)
+    quick_mtime: Mapped[Optional[float]] = mapped_column(Float)
     width: Mapped[Optional[int]] = mapped_column(Integer)
     height: Mapped[Optional[int]] = mapped_column(Integer)
     fps: Mapped[Optional[float]] = mapped_column(Float)
@@ -185,6 +191,16 @@ class SessionMediaPair(Base):
         String, ForeignKey("media_assets.id", ondelete="SET NULL")
     )
     frame_offset: Mapped[Optional[int]] = mapped_column(Integer)
+    # Décalage de synchro de la prise, image droite moins image gauche du même
+    # instant : le nombre que la page Synchronisation affiche. `frame_offset`
+    # est le début de la timeline (`max(gauche, gauche - droite)`), pas ce
+    # décalage ; on ne peut pas le retrouver depuis lui. Vide pour les prises
+    # figées avant le 07/12/2026.
+    sync_delta: Mapped[Optional[int]] = mapped_column(Integer)
+    # Nom donné à la prise (vide : « Prise N ») et heure de début de sa vidéo,
+    # lue dans le fichier (vide si elle n'y est pas) : `sessions.take_label`.
+    name: Mapped[Optional[str]] = mapped_column(String)
+    started_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
     calibration_profile: Mapped[Optional[str]] = mapped_column(String)
     calibration_sha256: Mapped[Optional[str]] = mapped_column(String)
     calibration_id: Mapped[Optional[str]] = mapped_column(
@@ -197,6 +213,70 @@ class SessionMediaPair(Base):
 
     __table_args__ = (
         UniqueConstraint("session_id", "position"),
+    )
+
+
+class SessionCalibration(Base):
+    """Calibration supplémentaire d'une session (D17, 07/12/2026).
+
+    Une sortie peut avoir plusieurs réglages des caméras. La calibration 1 est
+    celle de la session (`sessions.calibration_id`, dossier `calibration/`) ;
+    chaque ligne ici en ajoute une, numérotée à partir de 2 (dossier
+    `calibration-<n>/`). Le numéro ne change jamais. `calibration_id` reste
+    vide tant que la mire n'est pas calibrée. Une prise suit une calibration
+    par `session_media_pairs.calibration_id`.
+    """
+
+    __tablename__ = "session_calibrations"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    session_id: Mapped[str] = mapped_column(
+        String, ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False,
+    )
+    number: Mapped[int] = mapped_column(Integer, nullable=False)
+    calibration_id: Mapped[Optional[str]] = mapped_column(
+        String, ForeignKey("calibrations.id")
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+
+    __table_args__ = (
+        UniqueConstraint("session_id", "number"),
+    )
+
+
+class SessionExport(Base):
+    """Moment du dernier passage d'une session au statut « Exportée ».
+
+    Sert à dire honnêtement qu'une session exportée a changé depuis (poisson
+    ajouté ou corrigé) : elle repasse alors « En cours ».
+    """
+
+    __tablename__ = "session_exports"
+
+    session_id: Mapped[str] = mapped_column(
+        String, ForeignKey("sessions.id", ondelete="CASCADE"), primary_key=True,
+    )
+    exported_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+
+
+class SessionMediaFolder(Base):
+    """Dossier des vidéos d'une session (lot C, retours terrain 2026-10).
+
+    Les vidéos ne sont jamais copiées : la base retient leur chemin complet.
+    Ce dossier est leur racine commune au dernier moment où elles étaient
+    lisibles. Quand le disque change de lettre ou que le dossier est déplacé,
+    on indique le nouveau dossier une fois et toutes les prises sont reliées
+    (voir `relink.py`).
+    """
+
+    __tablename__ = "session_media_folders"
+
+    session_id: Mapped[str] = mapped_column(
+        String, ForeignKey("sessions.id", ondelete="CASCADE"), primary_key=True,
+    )
+    folder: Mapped[str] = mapped_column(String, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, default=datetime.utcnow, onupdate=datetime.utcnow
     )
 
 
@@ -285,6 +365,10 @@ class SpatialAnnotation(Base):
     is_grazing: Mapped[Optional[bool]] = mapped_column(Boolean)
 
     measurement_mm: Mapped[Optional[float]] = mapped_column(Float)
+    # Points A et B de la mesure, gauche et droite, en pixels de l'image
+    # source et de la vue rectifiée (JSON, `annodb.measurement_points`).
+    # NULL pour une mesure d'avant le 07/12/2026 : elle le dit à la lecture.
+    measurement_points_json: Mapped[Optional[str]] = mapped_column(Text)
     position_x_mm: Mapped[Optional[float]] = mapped_column(Float)
     position_y_mm: Mapped[Optional[float]] = mapped_column(Float)
     position_z_mm: Mapped[Optional[float]] = mapped_column(Float)
@@ -371,6 +455,9 @@ class EventType(Base):
     label: Mapped[str] = mapped_column(String, nullable=False)
     color: Mapped[str] = mapped_column(String, default="#f59e0b")
     symbol: Mapped[str] = mapped_column(String, default="●")
+    # Pictogramme de la pastille : nom du jeu intégré ou « image:<fichier> ».
+    # Vide : le pictogramme par défaut du type (event_types.icon_token).
+    icon: Mapped[Optional[str]] = mapped_column(String)
     shortcut: Mapped[Optional[str]] = mapped_column(String)
     scope: Mapped[str] = mapped_column(String, default="interval")
     description: Mapped[Optional[str]] = mapped_column(Text)

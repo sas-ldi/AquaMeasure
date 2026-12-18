@@ -14,6 +14,7 @@ if str(_FV_ROOT) not in sys.path:
     sys.path.insert(0, str(_FV_ROOT))
 
 from fish_annotate import REGISTRY_PROJECT, _ensure_db, is_available  # noqa: E402
+from src.annodb.app_settings import DEFAULT_FISHIAL_MIN_REFS  # noqa: E402
 
 _FISHIAL_LABELS = _FV_ROOT / "models" / "fishial_labels.json"
 
@@ -327,7 +328,7 @@ def list_species_summary(
         return []
     _ensure_db()
     catalog = _fishial_catalog_names()
-    min_refs = int(get_app_settings().get("fishial_min_refs", 5))
+    min_refs = int(get_app_settings().get("fishial_min_refs", DEFAULT_FISHIAL_MIN_REFS))
 
     with session_scope() as session:
         proj = session.scalar(select(Project).where(Project.name == project))
@@ -440,7 +441,7 @@ def species_promotion_eligibility(
     min_refs: Optional[int] = None,
 ) -> dict[str, Any]:
     if min_refs is None:
-        min_refs = int(get_app_settings().get("fishial_min_refs", 5))
+        min_refs = int(get_app_settings().get("fishial_min_refs", DEFAULT_FISHIAL_MIN_REFS))
     from sqlalchemy import select
     from src.annodb.connection import session_scope
     from src.annodb.models import TaxonNode

@@ -66,7 +66,7 @@ class SingleCalibrationLocationTest(unittest.TestCase):
         _write_calibration(legacy, 0.90)
         (self.cam / "active_profile.txt").write_text("fast_v2\n", encoding="utf-8")
         _write_calibration(self.cam, 0.31)
-        self.assertIn("RMSE 0.31 px", paths.calibration_summary())
+        self.assertIn("Erreur de calibration : 0,31 px", paths.calibration_summary())
 
     # ── Migration ────────────────────────────────────────────────────
 
@@ -77,14 +77,14 @@ class SingleCalibrationLocationTest(unittest.TestCase):
         note = paths.migrate_legacy_calib_profile()
         self.assertTrue(paths.calib_profile_complete())
         self.assertIn("fast_v2", note)
-        self.assertIn("RMSE 0.77 px", paths.calibration_summary())
+        self.assertIn("Erreur de calibration : 0,77 px", paths.calibration_summary())
 
     def test_la_migration_n_ecrase_jamais_la_calibration_visible(self):
         legacy = self.cam / "profiles" / "fast_v2"
         _write_calibration(legacy, 0.90)
         _write_calibration(self.cam, 0.31)
         note = paths.migrate_legacy_calib_profile()
-        self.assertIn("RMSE 0.31 px", paths.calibration_summary())
+        self.assertIn("Erreur de calibration : 0,31 px", paths.calibration_summary())
         self.assertIn("ignores", note)
 
     def test_la_migration_ne_supprime_rien(self):

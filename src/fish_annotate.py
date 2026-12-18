@@ -6,6 +6,7 @@ import json
 import os
 import sys
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
 
@@ -16,15 +17,22 @@ if str(_FV_ROOT) not in sys.path:
 
 _LABEL_MAP_CACHE: dict[str, str] | None = None
 
-# Rang laisse « non identifie » par l'observateur : le terrain ne permet pas
-# toujours de descendre jusqu'a l'espece, et un champ vide ne dit pas si le
-# rang est inconnu ou simplement pas encore saisi.
+# Deux sens qu'on ne mélange pas (même règle que `data_controller`) :
+# - « non identifiable » (NA) : l'observateur a regardé et tranché, on ne
+#   descendra pas plus bas à ce rang. C'est un résultat.
+# - « non identifié » : rien n'est encore décidé, le rang reste vide, le
+#   poisson est à identifier plus tard. Jamais NA.
 NA_LABEL = "NA"
 NA_TOKENS = frozenset({
     "na", "n/a", "n.a.", "nd", "n.d.",
-    "non identifie", "non identifié",
+    "non identifiable",
     "indetermine", "indéterminé",
     "inconnu",
+})
+# Saisies qui disent « plus tard » : elles valent un rang vide.
+TO_IDENTIFY_TOKENS = frozenset({
+    "non identifie", "non identifié",
+    "a identifier", "à identifier",
 })
 UNIDENTIFIED_TAXON_ID = "taxon-fish-generic"
 
@@ -150,7 +158,7 @@ def parse_taxon_label(text: str) -> str:
     from src.annodb.seed_fishial import normalize_scientific_name
 
     text = (text or "").strip()
-    if not text or text == "—" or is_na_label(text):
+    if not text or text == "—" or is_na_label(text) or text.casefold() in TO_IDENTIFY_TOKENS:
         return ""
     if " (" in text and text.endswith(")"):
         sci = text.rsplit(" (", 1)[1][:-1].strip()
@@ -392,19 +400,36 @@ def _heal_media_path(media, path: Path) -> None:
     media.rel_path = str(path)
 
 
+@lru_cache(maxsize=256)
+def _resolved_media_path(media_path: str) -> Path:
+    """Chemin absolu d'une vidéo, calculé une fois par chemin donné.
+
+    `Path.resolve()` ouvre le fichier sous Windows : 50 à 120 ms par appel
+    sur un dossier synchronisé (relevé du 29/11/2026), payés à chaque
+    changement de prise sur le fil de l'interface. Le résultat ne dépend que
+    du chemin ; le contenu, lui, est revérifié à chaque appel.
+    """
+    return Path(media_path).resolve()
+
+
 def resolve_media_id(
     media_path: str,
     *,
     project: str = REGISTRY_PROJECT,
     create: bool = False,
+    progress=None,
 ) -> Optional[str]:
-    """Resolve stable media_assets.id from a file path (sha256 / rel_path)."""
+    """Resolve stable media_assets.id from a file path (sha256 / rel_path).
+
+    `progress(chemin, octets lus, total)` suit la lecture de l'empreinte
+    complète, quand elle doit être calculée (import d'une vidéo nouvelle).
+    """
     from sqlalchemy import select
     from src.annodb.connection import session_scope
     from src.annodb.models import MediaAsset, Project
     from src.annodb.projects import get_or_create_project, register_media
 
-    path = Path(media_path).resolve()
+    path = _resolved_media_path(str(media_path))
     if not path.is_file():
         return None
 
@@ -423,6 +448,16 @@ def resolve_media_id(
         except ValueError:
             pass
 
+        from src.annodb.projects import (
+            FILE_CHANGED,
+            FILE_CLOUD,
+            MediaContentChanged,
+            file_signature,
+            find_by_quick,
+            verify_media_file,
+        )
+        from src.annodb.fingerprint import CloudOnlyFile, quick_fingerprint
+
         for rel in rel_candidates:
             row = session.scalar(
                 select(MediaAsset).where(
@@ -431,13 +466,40 @@ def resolve_media_id(
                 )
             )
             if row:
+                # D15 : un chemin connu ne suffit pas, le contenu doit etre
+                # celui de la video enregistree (simple `stat` tant que
+                # taille et date n'ont pas bouge). Un autre contenu au meme
+                # endroit n'est jamais rattache a ce media (X1).
+                verdict = verify_media_file(row, path)
+                if verdict == FILE_CHANGED:
+                    if create:
+                        raise MediaContentChanged(path, row.id)
+                    return None
+                if verdict == FILE_CLOUD and create:
+                    raise CloudOnlyFile(path)
                 return row.id
+
+        # Empreinte rapide : un fichier renomme ou deplace retrouve sa video
+        # en lisant 12 Mo, pas le fichier entier.
+        size, _mtime = file_signature(path)
+        try:
+            quick = quick_fingerprint(path, size=size)
+        except CloudOnlyFile:
+            if create:
+                raise
+            return None
+        by_quick = find_by_quick(session, quick, size, project_id=proj.id)
+        if by_quick is not None:
+            if create:
+                _heal_media_path(by_quick, path)
+            return by_quick.id
 
         # Empreinte mise en cache : sans cela, plusieurs Go etaient relus a
         # chaque annotation et a chaque enregistrement de session.
         from src.annodb.projects import sha256_for_path
 
-        sha = sha256_for_path(session, path, project_id=proj.id)
+        on_bytes = None if progress is None else (lambda done, total: progress(path, done, total))
+        sha = sha256_for_path(session, path, project_id=proj.id, progress=on_bytes)
         by_hash = session.scalar(
             select(MediaAsset).where(
                 MediaAsset.project_id == proj.id,
@@ -461,6 +523,9 @@ def resolve_media_id(
                 file_path=path,
                 media_type=media_type,
                 copy_into_store=False,
+                progress=on_bytes,
+                # Calculée à l'instant, même transaction : pas relue.
+                known_sha256=sha,
             )
             return media.id
     return None
@@ -648,8 +713,12 @@ def attach_media_pair(
     calibration_profile: Optional[str] = None,
     calibration_sha256: Optional[str] = None,
     stereo_rmse: Optional[float] = None,
+    sync_delta: Optional[int] = None,
 ) -> Optional[dict[str, Any]]:
     """Attache la paire de videos a une session et **fige** l'offset de synchro.
+
+    `sync_delta` : decalage de synchro (droite moins gauche) qui accompagne un
+    `frame_offset` donne ; sans offset donne, les deux viennent de l'etabli.
 
     Les DEUX videos sont enregistrees en base : jusqu'ici seule la gauche
     l'etait, ce qui rendait la paire irrecuperable a la reouverture.
@@ -674,14 +743,27 @@ def attach_media_pair(
     explicit_offset = frame_offset is not None
     if not explicit_offset:
         frame_offset = sync_offset_for_pair(left_path, right_path)
-    profile = active_calibration()
+        sync_delta = sync_delta_for_pair(left_path, right_path)
+    explicit_calibration = bool(calibration_profile or calibration_sha256)
+    # La calibration de la prise est celle de SA session (D1). Celle posée sur
+    # l'établi ne sert que s'il appartient à cette session (ou à personne,
+    # comportement historique) : sinon elle viendrait d'une autre sortie.
+    session_calib = {} if explicit_calibration else _session_calibration(session_id)
+    if session_calib:
+        profile = {}
+        calibration_profile = session_calib.get("profile_name")
+        calibration_sha256 = session_calib.get("sha256")
+    elif explicit_calibration or _workbench_belongs_to(session_id):
+        profile = active_calibration()
+    else:
+        profile = {}
     calibration_profile = calibration_profile or profile.get("profile_name")
     calibration_sha256 = calibration_sha256 or profile.get("calibration_sha256")
 
     _ensure_db()
     with session_scope() as session:
-        calibration_id = None
-        if calibration_sha256:
+        calibration_id = session_calib.get("calibration_id") if session_calib else None
+        if calibration_sha256 and calibration_id is None:
             media = session.get(MediaAsset, left_id) if left_id else None
             calib_row = register_calibration(
                 session,
@@ -706,6 +788,7 @@ def attach_media_pair(
             calibration_sha256=calibration_sha256,
             calibration_id=calibration_id,
             refreeze_offset=explicit_offset,
+            sync_delta=sync_delta,
         )
         if row is not None and not (row.operator or "").strip():
             # La session devient active : c'est le moment ou quelqu'un y
@@ -713,7 +796,331 @@ def attach_media_pair(
             from src.annodb.annotators import current_author_name
 
             row.operator = current_author_name(session)
+        if row is not None:
+            from src.annodb.relink import remember_folder_from_media
+
+            remember_folder_from_media(session, session_id)
         return session_as_dict(session, row) if row else None
+
+
+WORKBENCH_CONTEXT_FILE = "active_context.json"
+
+
+def _workbench_owner() -> Optional[str]:
+    """Session propriétaire de l'établi (`active_context.json`), ou None."""
+    import json
+
+    from src.annodb.rectify import camera_params_dir
+
+    root = camera_params_dir()
+    path = root / WORKBENCH_CONTEXT_FILE if root is not None else None
+    if path is None or not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    owner = str((data or {}).get("session_id") or "") if isinstance(data, dict) else ""
+    return owner or None
+
+
+def _workbench_belongs_to(session_id: str) -> bool:
+    owner = _workbench_owner()
+    return owner is None or owner == str(session_id)
+
+
+def _session_calibration(session_id: str) -> dict[str, Any]:
+    """Calibration enregistrée pour la session (table `calibrations`), ou {}."""
+    from src.annodb.calibrations import calibration_as_dict
+    from src.annodb.connection import session_scope
+    from src.annodb.models import Calibration, CaptureSession
+
+    if not session_id:
+        return {}
+    _ensure_db()
+    with session_scope() as session:
+        row = session.get(CaptureSession, session_id)
+        if row is None or not row.calibration_id:
+            return {}
+        return calibration_as_dict(session.get(Calibration, row.calibration_id))
+
+
+def rename_session(session_id: str, name: str) -> Optional[dict[str, Any]]:
+    """Renomme une session (nom non vide) ; le nom suit sur ses médias."""
+    from src.annodb.connection import session_scope
+    from src.annodb.sessions import rename_session as _rename
+    from src.annodb.sessions import session_as_dict
+
+    _ensure_db()
+    with session_scope() as session:
+        row = _rename(session, session_id, name)
+        return session_as_dict(session, row) if row else None
+
+
+def set_pair_frame_offset(
+    pair_id: str, frame_offset: Optional[int], sync_delta: Optional[int] = None,
+) -> Optional[dict[str, Any]]:
+    """Fige l'offset d'une prise désignée par son id (synchro de son établi)
+    et son décalage de synchro (droite moins gauche)."""
+    from src.annodb.connection import session_scope
+    from src.annodb.sessions import session_as_dict, set_pair_frame_offset as _set
+
+    _ensure_db()
+    with session_scope() as session:
+        row = _set(session, pair_id, frame_offset, sync_delta)
+        return session_as_dict(session, row) if row else None
+
+
+def register_session_calibration(session_id: str, directory: str) -> Optional[dict[str, Any]]:
+    """Enregistre la calibration du dossier et la rattache à la session.
+
+    `directory` = dossier contenant les `.npy` (l'établi ou le rangement de la
+    session). Renvoie la session, ou None si la calibration est incomplète.
+    """
+    from src.annodb.calibrations import register_calibration
+    from src.annodb.connection import session_scope
+    from src.annodb.rectify import load_calibration_profile
+    from src.annodb.sessions import session_as_dict, set_session_calibration
+
+    calib = load_calibration_profile(Path(directory), profile="classic")
+    if calib is None:
+        return None
+    summary = calib.summary()
+    width, height = _calibration_image_size(directory)
+    _ensure_db()
+    with session_scope() as session:
+        calib_row = register_calibration(
+            session,
+            profile_name=summary.get("profile_name") or "classic",
+            sha256=summary["calibration_sha256"],
+            alpha=summary.get("alpha"),
+            image_width=width,
+            image_height=height,
+            baseline_mm=summary.get("baseline_mm"),
+            stereo_rmse=summary.get("stereo_rmse"),
+        )
+        row = set_session_calibration(
+            session,
+            session_id,
+            calibration_id=calib_row.id if calib_row is not None else None,
+            calibration_profile=summary.get("profile_name") or "classic",
+            calibration_sha256=summary["calibration_sha256"],
+        )
+        return session_as_dict(session, row) if row else None
+
+
+def _calibration_image_size(directory: str) -> tuple[Optional[int], Optional[int]]:
+    """Taille des images de la mire (`verify/image_sizes.npy`), sinon (None, None).
+
+    Notée en base avec la calibration : le format d'une prise se compare
+    alors à SA calibration, même rangée dans une autre session (D17).
+    """
+    try:
+        import numpy as np
+
+        sizes = np.asarray(np.load(Path(directory) / "verify" / "image_sizes.npy")).reshape(-1, 2)
+        width, height = int(sizes[0][0]), int(sizes[0][1])
+    except (OSError, ValueError, IndexError):
+        return None, None
+    return (width, height) if width > 0 and height > 0 else (None, None)
+
+
+def register_slot_calibration(session_id: str, number: int, directory: str) -> Optional[dict[str, Any]]:
+    """Calibration n ≥ 2 de la session (D17) calculée dans `directory`.
+
+    Comme `register_session_calibration`, pour une calibration ajoutée : les
+    prises non mesurées qui suivaient la précédente version de cette
+    calibration la suivent ; les autres prises ne bougent pas.
+    """
+    from src.annodb.calibrations import register_calibration, set_slot_calibration
+    from src.annodb.connection import session_scope
+    from src.annodb.models import CaptureSession
+    from src.annodb.rectify import load_calibration_profile
+    from src.annodb.sessions import session_as_dict
+
+    calib = load_calibration_profile(Path(directory), profile="classic")
+    if calib is None:
+        return None
+    summary = calib.summary()
+    width, height = _calibration_image_size(directory)
+    _ensure_db()
+    with session_scope() as session:
+        calib_row = register_calibration(
+            session,
+            profile_name=summary.get("profile_name") or "classic",
+            sha256=summary["calibration_sha256"],
+            alpha=summary.get("alpha"),
+            image_width=width,
+            image_height=height,
+            baseline_mm=summary.get("baseline_mm"),
+            stereo_rmse=summary.get("stereo_rmse"),
+        )
+        set_slot_calibration(session, session_id, int(number),
+                             calib_row.id if calib_row is not None else None)
+        row = session.get(CaptureSession, session_id)
+        return session_as_dict(session, row) if row else None
+
+
+def add_session_calibration(session_id: str) -> int:
+    """« Ajouter une calibration » : son numéro (2, 3...)."""
+    from src.annodb.calibrations import add_session_calibration as _add
+    from src.annodb.connection import session_scope
+
+    _ensure_db()
+    with session_scope() as session:
+        return _add(session, session_id)
+
+
+def remove_session_calibration(session_id: str, number: int) -> bool:
+    from src.annodb.calibrations import remove_session_calibration as _remove
+    from src.annodb.connection import session_scope
+
+    _ensure_db()
+    with session_scope() as session:
+        return _remove(session, session_id, int(number))
+
+
+def set_take_calibration(pair_id: str, calibration_id: Optional[str]) -> Optional[dict[str, Any]]:
+    """Calibration d'une prise non mesurée (menu de la prise, D17)."""
+    from src.annodb.calibrations import set_pair_calibration
+    from src.annodb.connection import session_scope
+    from src.annodb.models import CaptureSession
+    from src.annodb.sessions import session_as_dict
+
+    _ensure_db()
+    with session_scope() as session:
+        pair = set_pair_calibration(session, pair_id, calibration_id or None)
+        row = session.get(CaptureSession, pair.session_id)
+        return session_as_dict(session, row, with_stats=False) if row else None
+
+
+def reopen_modified_exports() -> list[str]:
+    """Sessions exportées modifiées depuis : repassées « En cours » (F7)."""
+    from src.annodb.connection import session_scope
+    from src.annodb.sessions import reopen_modified_exports as _reopen
+
+    _ensure_db()
+    with session_scope() as session:
+        return _reopen(session)
+
+
+def add_takes(
+    session_id: str,
+    pairs: list[tuple[str, str]],
+    *,
+    project: str = REGISTRY_PROJECT,
+    progress=None,
+) -> dict[str, Any]:
+    """Rattache plusieurs prises d'un coup, dans l'ordre, à la suite.
+
+    `progress(chemin, octets lus, total)` : lecture de l'empreinte en cours.
+
+    Tout ou rien : si une seule vidéo appartient déjà à une autre session
+    (un média = une session), rien n'est rattaché et `MediaAlreadyAttachedError`
+    est levée avec le nom de la vidéo. Calcule les empreintes : **hors du
+    thread UI**. Renvoie `{"session": dict, "pair_ids": [...]}`.
+    """
+    from src.annodb.connection import session_scope
+    from src.annodb.models import CaptureSession
+    from src.annodb.sessions import (
+        MediaAlreadyAttachedError,
+        _stamp_media,
+        assert_media_free,
+        attach_media_pair as _attach,
+        media_pairs,
+        session_as_dict,
+    )
+
+    resolved: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for left_path, right_path in pairs:
+        if not left_path or not right_path:
+            raise ValueError("Chaque prise demande une vidéo gauche et une vidéo droite")
+        for path in (left_path, right_path):
+            if not Path(path).is_file():
+                raise FileNotFoundError(f"Vidéo introuvable : {path}")
+        left_id = resolve_media_id(left_path, project=project, create=True, progress=progress)
+        right_id = resolve_media_id(right_path, project=project, create=True, progress=progress)
+        for media_id, path in ((left_id, left_path), (right_id, right_path)):
+            if media_id in seen:
+                raise MediaAlreadyAttachedError(
+                    f"La vidéo « {Path(path).name} » est proposée deux fois dans le lot."
+                )
+            seen.add(media_id)
+        resolved.append((left_id, right_id))
+
+    session_calib = _session_calibration(session_id)
+    _ensure_db()
+    with session_scope() as session:
+        row = session.get(CaptureSession, session_id)
+        if row is None:
+            raise ValueError("Session introuvable")
+        # Vérification complète AVANT la première écriture.
+        for left_id, right_id in resolved:
+            assert_media_free(session, left_id, session_id=session_id, role="vidéo gauche")
+            assert_media_free(session, right_id, session_id=session_id, role="vidéo droite")
+        before = {p.id for p in media_pairs(session, session_id)}
+        for left_id, right_id in resolved:
+            _attach(
+                session,
+                session_id,
+                left_media_id=left_id,
+                right_media_id=right_id,
+                calibration_profile=session_calib.get("profile_name"),
+                calibration_sha256=session_calib.get("sha256"),
+                calibration_id=session_calib.get("calibration_id"),
+            )
+        new_ids = [p.id for p in media_pairs(session, session_id) if p.id not in before]
+        # Lieu, date et nom de la session sur les médias : l'export les lit là.
+        _stamp_media(session, row, tuple(m for pair in resolved for m in pair))
+        if row.operator is None or not str(row.operator).strip():
+            from src.annodb.annotators import current_author_name
+
+            row.operator = current_author_name(session)
+        from src.annodb.relink import remember_folder_from_media
+
+        remember_folder_from_media(session, session_id)
+        return {"session": session_as_dict(session, row), "pair_ids": new_ids}
+
+
+def detach_media_pair(pair_id: str) -> Optional[dict[str, Any]]:
+    """Retire une prise sans annotation ; lève `TakeHasMeasurementsError` sinon."""
+    from src.annodb.connection import session_scope
+    from src.annodb.sessions import detach_media_pair as _detach
+    from src.annodb.sessions import session_as_dict
+
+    _ensure_db()
+    with session_scope() as session:
+        row = _detach(session, pair_id)
+        return session_as_dict(session, row) if row else None
+
+
+def media_owner_by_path(path: str) -> Optional[dict[str, Any]]:
+    """Session (et prise) d'une vidéo connue par son chemin, sans calculer d'empreinte.
+
+    `pair_id` est vide pour une session d'avant les prises multiples.
+    """
+    from sqlalchemy import select
+    from src.annodb.connection import session_scope
+    from src.annodb.models import MediaAsset, SessionMediaPair
+    from src.annodb.sessions import find_session_for_media, pair_for_media
+
+    if not path:
+        return None
+    resolved = str(Path(path).resolve())
+    _ensure_db()
+    with session_scope() as session:
+        media = session.scalar(
+            select(MediaAsset).where(MediaAsset.rel_path.in_([resolved, str(path)]))
+        )
+        if media is None:
+            return None
+        row = find_session_for_media(session, media.id)
+        if row is None:
+            return None
+        pair = pair_for_media(session, media.id)
+        pair_id = pair.id if isinstance(pair, SessionMediaPair) else ""
+        return {"session_id": row.id, "name": row.name, "pair_id": pair_id}
 
 
 def _same_path(a: str, b: str) -> bool:
@@ -722,13 +1129,14 @@ def _same_path(a: str, b: str) -> bool:
     return str(Path(a).resolve()).lower() == str(Path(b).resolve()).lower()
 
 
-def sync_offset_for_pair(left_path: str, right_path: str) -> Optional[int]:
-    """Offset de `sync_frames.npy`, seulement s'il decrit CETTE paire.
+def sync_frames_for_pair(left_path: str, right_path: str) -> Optional[tuple[int, int]]:
+    """(image gauche, image droite) de `sync_frames.npy`, seulement s'il
+    decrit CETTE paire.
 
     `videos.txt` dit quelle paire a ete synchronisee ; une autre paire recoit
-    None (offset inconnu) plutot que le decalage d'une autre prise.
+    None (synchro inconnue) plutot que le decalage d'une autre prise.
     """
-    from src.annodb.frame_ref import timeline_offset
+    from src.annodb.frame_ref import read_sync_frames
     from src.annodb.rectify import camera_params_dir
 
     root = camera_params_dir()
@@ -738,7 +1146,23 @@ def sync_offset_for_pair(left_path: str, right_path: str) -> Optional[int]:
     saved = [line.strip() for line in txt.read_text(encoding="utf-8").splitlines()[:2]]
     if len(saved) < 2 or not (_same_path(saved[0], left_path) and _same_path(saved[1], right_path)):
         return None
-    return timeline_offset(root)
+    return read_sync_frames(root)
+
+
+def sync_offset_for_pair(left_path: str, right_path: str) -> Optional[int]:
+    """Debut de timeline (`frame_offset`) de la synchro de CETTE paire."""
+    frames = sync_frames_for_pair(left_path, right_path)
+    if frames is None:
+        return None
+    left_sync, right_sync = frames
+    return max(left_sync, -(right_sync - left_sync))
+
+
+def sync_delta_for_pair(left_path: str, right_path: str) -> Optional[int]:
+    """Decalage de synchro de CETTE paire : image droite moins image gauche
+    du meme instant (`wording.offset_text`, la page Synchronisation)."""
+    frames = sync_frames_for_pair(left_path, right_path)
+    return None if frames is None else int(frames[1]) - int(frames[0])
 
 
 def join_loaded_pair(
@@ -748,17 +1172,34 @@ def join_loaded_pair(
     *,
     project: str = REGISTRY_PROJECT,
     stereo_rmse: Optional[float] = None,
+    replace_pair_id: str = "",
+    allow_replace: bool = True,
+    attach: bool = True,
 ) -> dict[str, Any]:
     """La session suit la paire chargee, sinon la paire rejoint la session active.
 
     `action` vaut : `open` (paire deja rangee), `replaced` (une video d'une
     prise a change), `attached` (paire libre ajoutee a la session active),
-    `conflict` (les deux videos sont dans des prises differentes) ou `none`.
-    Calcule les empreintes : **a appeler hors du thread UI**.
+    `conflict` (les deux videos sont dans des prises differentes), `refused`
+    (la prise a remplacer porte des mesures : `message` dit quoi faire),
+    `mixed` (une seule des deux videos appartient deja a une prise et
+    `allow_replace` est faux : rien n'est ecrit) ou `none`.
+    `replace_pair_id` : prise active dont l'utilisateur change les
+    videos (Synchronisation) ; une paire libre la remplace au lieu de
+    devenir une nouvelle prise. `allow_replace=False` (Mesure, brouillon) :
+    aucune prise existante n'est modifiee. `attach=False` : une paire libre
+    n'est pas rangee, l'action vaut `free` (Mesure demande d'abord a
+    l'utilisateur s'il veut creer la prise). Calcule les empreintes : **a
+    appeler hors du thread UI**.
     """
     from src.annodb.connection import session_scope
     from src.annodb.models import CaptureSession, SessionMediaPair
-    from src.annodb.sessions import pair_for_media, replace_pair_media, session_as_dict
+    from src.annodb.sessions import (
+        TakeHasMeasurementsError,
+        pair_for_media,
+        replace_pair_media,
+        session_as_dict,
+    )
 
     left_id = resolve_media_id(left_path, project=project, create=True)
     right_id = resolve_media_id(right_path, project=project, create=True)
@@ -767,6 +1208,10 @@ def join_loaded_pair(
         left_pair = pair_for_media(session, left_id)
         right_pair = pair_for_media(session, right_id)
         pair = left_pair or right_pair
+        if pair is None and replace_pair_id:
+            target = session.get(SessionMediaPair, replace_pair_id)
+            if target is not None and str(target.session_id) == str(active_session_id):
+                pair = target
         if pair is not None:
             if left_pair is not None and right_pair is not None:
                 if left_pair.id != right_pair.id:
@@ -775,17 +1220,44 @@ def join_loaded_pair(
                 return {"action": "open", "session": session_as_dict(session, row)}
             if not isinstance(pair, SessionMediaPair):
                 return {"action": "conflict", "session": None}
-            row = replace_pair_media(
-                session, pair, left_media_id=left_id, right_media_id=right_id,
-                frame_offset=sync_offset_for_pair(left_path, right_path),
-            )
+            if replace_pair_id and pair.id != replace_pair_id:
+                # La video choisie appartient a une autre prise que la prise active.
+                return {"action": "conflict", "session": None}
+            if not allow_replace:
+                return {"action": "mixed", "session": None}
+            try:
+                row = replace_pair_media(
+                    session, pair, left_media_id=left_id, right_media_id=right_id,
+                    frame_offset=sync_offset_for_pair(left_path, right_path),
+                    sync_delta=sync_delta_for_pair(left_path, right_path),
+                )
+            except TakeHasMeasurementsError as exc:
+                return {"action": "refused", "session": None, "message": str(exc)}
             return {"action": "replaced", "session": session_as_dict(session, row)}
     if not active_session_id:
         return {"action": "none", "session": None}
+    if not attach:
+        return {"action": "free", "session": None}
     row = attach_media_pair(
         active_session_id, left_path, right_path, project=project, stereo_rmse=stereo_rmse,
     )
     return {"action": "attached" if row else "none", "session": row}
+
+
+def pair_replacement_block(pair_id: str) -> str:
+    """Pourquoi les vidéos de cette prise ne peuvent pas changer ("" = libre)."""
+    from src.annodb.connection import session_scope
+    from src.annodb.models import SessionMediaPair
+    from src.annodb.sessions import measured_pair_message, pair_is_measured
+
+    if not pair_id:
+        return ""
+    _ensure_db()
+    with session_scope() as session:
+        pair = session.get(SessionMediaPair, pair_id)
+        if pair is None or not pair_is_measured(session, pair):
+            return ""
+        return measured_pair_message(session, pair)
 
 
 def refreeze_pair_offset(left_path: str, right_path: str) -> Optional[dict[str, Any]]:
@@ -806,7 +1278,9 @@ def refreeze_pair_offset(left_path: str, right_path: str) -> Optional[dict[str, 
         pair = pair_for_media(session, left_id)
         if not isinstance(pair, SessionMediaPair) or pair.right_media_id != right_id:
             return None
-        return session_as_dict(session, replace_pair_media(session, pair, frame_offset=offset))
+        return session_as_dict(session, replace_pair_media(
+            session, pair, frame_offset=offset,
+            sync_delta=sync_delta_for_pair(left_path, right_path)))
 
 
 def move_media_pair(pair_id: str, target_session_id: str) -> Optional[dict[str, Any]]:
@@ -863,10 +1337,16 @@ def session_export_preview(session_id: str) -> dict[str, Any]:
 
 
 def repoint_media(media_id: str, replacement_path: str) -> dict[str, Any]:
-    """Répare le chemin d'une vidéo déplacée après vérification SHA-256."""
+    """Répare le chemin d'une vidéo déplacée après vérification SHA-256.
+
+    Même service que la page Sessions (`annodb.relink`). Une vidéo dont
+    l'empreinte n'a jamais été notée est acceptée, comme avant : il n'y a
+    rien à quoi la comparer.
+    """
     from src.annodb.connection import session_scope
     from src.annodb.models import MediaAsset
-    from src.annodb.projects import sha256_for_path
+    from src.annodb.relink import relink_media, remember_folder_from_media
+    from src.annodb.sessions import find_session_for_media
 
     path = Path(replacement_path).resolve()
     if not path.is_file():
@@ -876,21 +1356,270 @@ def repoint_media(media_id: str, replacement_path: str) -> dict[str, Any]:
         media = session.get(MediaAsset, media_id)
         if media is None:
             raise ValueError("Vidéo inconnue dans la base")
-        digest = sha256_for_path(session, path, project_id=media.project_id)
-        if media.sha256 and digest != media.sha256:
-            raise ValueError(
-                f"Le fichier choisi n'est pas la vidéo attendue « {Path(media.rel_path).name} » "
-                "(empreinte SHA-256 différente)."
+        result = relink_media(session, media_id, str(path), force=not media.sha256)
+        owner = find_session_for_media(session, media_id)
+        if owner is not None:
+            remember_folder_from_media(session, owner.id)
+        return result
+
+
+def session_media_folder(session_id: str) -> str:
+    """Dossier des vidéos retenu pour la session ("" s'il n'y en a pas)."""
+    from src.annodb.connection import session_scope
+    from src.annodb.relink import session_folder
+
+    if not session_id:
+        return ""
+    _ensure_db()
+    with session_scope() as session:
+        return session_folder(session, session_id)
+
+
+def plan_session_relink(
+    session_id: str, folder: str, *, progress=None, should_stop=None,
+) -> dict[str, Any]:
+    """Cherche sous `folder` les vidéos manquantes de la session (n'écrit rien).
+
+    Peut lire des fichiers entiers pour vérifier leur empreinte : **hors du
+    fil de l'interface**. Voir `annodb.relink.plan_relink`.
+    """
+    from src.annodb.connection import session_scope
+    from src.annodb.relink import plan_relink
+
+    _ensure_db()
+    with session_scope() as session:
+        return plan_relink(session, session_id, folder, progress=progress, should_stop=should_stop)
+
+
+def apply_session_relink(
+    session_id: str, items: list[dict[str, Any]], *, force: bool = False,
+) -> dict[str, Any]:
+    """Relie les vidéos trouvées par `plan_session_relink`.
+
+    `force=True` seulement après une confirmation explicite de l'utilisateur
+    (fichiers dont l'empreinte diffère de celle de la vidéo d'origine).
+    """
+    from src.annodb.connection import session_scope
+    from src.annodb.relink import apply_relink
+
+    _ensure_db()
+    with session_scope() as session:
+        return apply_relink(session, session_id, items, force=force)
+
+
+def relink_session_media(
+    session_id: str, media_id: str, new_path: str, *, force: bool = False,
+) -> dict[str, Any]:
+    """Relie une seule vidéo ; lève `FingerprintMismatch` si elle diffère."""
+    from src.annodb.connection import session_scope
+    from src.annodb.relink import relink_media, remember_folder_from_media
+
+    _ensure_db()
+    with session_scope() as session:
+        result = relink_media(session, media_id, new_path, force=force)
+        if session_id:
+            result["folder"] = remember_folder_from_media(session, session_id)
+        return result
+
+
+def _take_side(session, media_id: str) -> dict[str, Any]:
+    """État d'une vidéo de prise, sans lecture (simple `stat`)."""
+    from src.annodb.models import MediaAsset
+    from src.annodb.projects import FILE_MISSING, media_file_state, resolve_media_path
+
+    media = session.get(MediaAsset, media_id) if media_id else None
+    if media is None:
+        return {"media_id": "", "name": "", "path": "", "state": FILE_MISSING}
+    path = resolve_media_path(media)
+    return {
+        "media_id": media.id,
+        "name": Path(media.rel_path).name,
+        "path": str(path),
+        "state": media_file_state(media, path),
+    }
+
+
+def take_media_status(pair_id: str) -> dict[str, Any]:
+    """Les deux vidéos d'une prise sont-elles là, et sont-ce bien elles ? (D15)
+
+    Lecture seule, un `stat` par vidéo : assez rapide pour le fil de
+    l'interface. ``state`` vaut `same`, `unverified` (à relire : date
+    changée, ou vidéo sans empreinte rapide), `changed`, `missing` ou `cloud`.
+    """
+    from src.annodb.connection import session_scope
+    from src.annodb.models import SessionMediaPair
+
+    _ensure_db()
+    with session_scope() as session:
+        pair = session.get(SessionMediaPair, pair_id) if pair_id else None
+        if pair is None:
+            return {}
+        return {
+            "pair_id": pair.id,
+            "session_id": pair.session_id,
+            "left": _take_side(session, pair.left_media_id),
+            "right": _take_side(session, pair.right_media_id),
+        }
+
+
+def verify_take_media(pair_id: str, *, search: bool = True, should_stop=None) -> dict[str, Any]:
+    """Vérifie les vidéos d'une prise avant de l'ouvrir (D15). Hors du fil de l'interface.
+
+    Pour chaque vidéo : empreinte rapide comparée (12 Mo lus si taille ou
+    date ont changé, l'empreinte d'un média ancien est calculée au premier
+    accès). Une vidéo absente est cherchée par empreinte rapide près de la
+    session (`relink.find_nearby`) ; son chemin n'est réécrit que si
+    l'empreinte concorde. Rend ``left`` / ``right`` (``state``, ``path``,
+    ``name``, ``media_id``, ``relinked_from`` si le chemin a été réécrit),
+    ``ok`` (les deux vidéos sont les bonnes) et ``prove`` (médias dont
+    l'empreinte complète est à refaire en tâche de fond).
+    """
+    from src.annodb.connection import session_scope
+    from src.annodb.models import MediaAsset, SessionMediaPair
+    from src.annodb.projects import (
+        FILE_MISSING,
+        FILE_SAME,
+        _signature_matches,
+        file_signature,
+        resolve_media_path,
+        verify_media_file,
+    )
+    from src.annodb.relink import find_nearby, relink_media, remember_folder_from_media
+
+    _ensure_db()
+    out: dict[str, Any] = {"pair_id": pair_id, "ok": False, "prove": []}
+    with session_scope() as session:
+        pair = session.get(SessionMediaPair, pair_id) if pair_id else None
+        if pair is None:
+            return out
+        out["session_id"] = pair.session_id
+        relinked = False
+        for side, media_id in (("left", pair.left_media_id), ("right", pair.right_media_id)):
+            media = session.get(MediaAsset, media_id) if media_id else None
+            if media is None:
+                out[side] = {"media_id": "", "name": "", "path": "", "state": FILE_MISSING}
+                continue
+            path = resolve_media_path(media)
+            state = verify_media_file(media, path)
+            item = {"media_id": media.id, "name": Path(media.rel_path).name,
+                    "path": str(path), "state": state}
+            if state == FILE_MISSING and search:
+                hit = find_nearby(session, media.id, pair.session_id, should_stop=should_stop)
+                if hit is not None:
+                    result = relink_media(session, media.id, hit["new_path"])
+                    item.update(state=FILE_SAME, path=result["path"],
+                                relinked_from=result["old_path"])
+                    relinked = True
+            if item["state"] == FILE_SAME:
+                size, mtime = file_signature(Path(item["path"]))
+                if media.sha256 and not _signature_matches(media, size, mtime):
+                    out["prove"].append(media.id)
+            out[side] = item
+        if relinked:
+            remember_folder_from_media(session, pair.session_id)
+        out["ok"] = all(out[side]["state"] == FILE_SAME for side in ("left", "right"))
+        return out
+
+
+def prove_media_files(media_ids: list[str]) -> dict[str, str]:
+    """Empreinte complète (la preuve) des vidéos citées : fichier entier relu.
+
+    **Tâche de fond** : plusieurs Go par vidéo. Rend `media_id -> verdict`
+    (`same`, `different`, `unknown`) ; une vidéo « different » est dite
+    changée à sa prochaine ouverture.
+    """
+    from src.annodb.connection import session_scope
+    from src.annodb.relink import prove_media
+
+    out: dict[str, str] = {}
+    _ensure_db()
+    for media_id in media_ids or []:
+        with session_scope() as session:
+            out[str(media_id)] = prove_media(session, str(media_id))
+    return out
+
+
+def locate_moved_files(folder: str, old_paths: list[str]) -> dict[str, str]:
+    """Retrouve par leur nom, sous `folder`, des fichiers que la base ne connaît pas.
+
+    Sert aux vidéos de la mire (seul `videos.txt` les nomme) : ancien chemin
+    vers nouveau chemin. Parcourt le dossier : **hors du fil de l'interface**.
+    """
+    from src.annodb.relink import locate_files
+
+    return locate_files(folder, [str(p) for p in old_paths or [] if p])
+
+
+DRAFT_SESSION_PREFIX = "Brouillon du "
+DRAFT_SESSION_SITE = "Lieu à préciser"
+DRAFT_SESSION_NOTES = (
+    "Créée automatiquement : des poissons ont été enregistrés sans session ouverte."
+)
+
+
+def draft_session_name(day: Any = None) -> str:
+    """« Brouillon du JJ/MM/AAAA » : la sortie qui reçoit les mesures hors session."""
+    from datetime import datetime
+
+    when = day or datetime.now()
+    return f"{DRAFT_SESSION_PREFIX}{when:%d/%m/%Y}"
+
+
+def ensure_draft_session(day: Any = None) -> dict[str, Any]:
+    """Session « Brouillon » du jour, « En cours », créée au besoin.
+
+    Mesurer sans avoir ouvert de session ne doit pas laisser de mesure hors de
+    toute sortie : la paire mesurée est rangée dans ce brouillon, que
+    l'utilisateur renomme ensuite. Renvoie la session et `created`.
+
+    Seul un brouillon encore ouvert (« En cours » ou « À venir ») est repris :
+    une session terminée ou exportée qui porte le même nom ne reçoit jamais de
+    prise ; un nouveau brouillon est alors créé.
+
+    Le brouillon se reconnaît à son identifiant (`sessions.DRAFT_ID_PREFIX`),
+    jamais à son seul nom : une vraie session renommée « Brouillon du ... »
+    ne reçoit pas de prise. Il doit aussi porter encore le nom du jour : un
+    brouillon que l'utilisateur a renommé est devenu une vraie session.
+    """
+    from datetime import datetime
+
+    from sqlalchemy import select
+    from src.annodb.annotators import current_author_name
+    from src.annodb.connection import session_scope
+    from src.annodb.models import CaptureSession
+    from src.annodb.sessions import DRAFT_ID_PREFIX, STATUS_ACTIVE, STATUS_PLANNED
+    from src.annodb.sessions import create_session as _create
+    from src.annodb.sessions import new_draft_id, session_as_dict
+
+    when = day or datetime.now()
+    name = draft_session_name(when)
+    _ensure_db()
+    with session_scope() as session:
+        row = session.scalars(
+            select(CaptureSession)
+            .where(
+                CaptureSession.id.startswith(DRAFT_ID_PREFIX, autoescape=True),
+                CaptureSession.name == name,
+                CaptureSession.status.in_((STATUS_ACTIVE, STATUS_PLANNED)),
             )
-        media.rel_path = str(path)
-        media.sha256 = digest
-        try:
-            stat = path.stat()
-            media.sha256_size = stat.st_size
-            media.sha256_mtime = stat.st_mtime
-        except OSError:
-            pass
-        return {"media_id": media.id, "path": str(path), "sha256": digest}
+            .order_by(CaptureSession.created_at)
+            .limit(1)
+        ).first()
+        created = row is None
+        if row is None:
+            row = _create(
+                session,
+                name=name,
+                site=DRAFT_SESSION_SITE,
+                session_date=when.strftime("%Y-%m-%d"),
+                notes=DRAFT_SESSION_NOTES,
+                operator=current_author_name(session),
+                status=STATUS_ACTIVE,
+                session_id=new_draft_id(),
+            )
+        out = session_as_dict(session, row, with_stats=False)
+        out["created"] = created
+        return out
 
 
 def active_calibration() -> dict[str, Any]:
@@ -1017,24 +1746,30 @@ def list_observations(
         media_id = resolve_media_id(media_path, project=project)
 
     with session_scope() as session:
-        proj = session.scalar(select(Project).where(Project.name == project))
-        if not proj:
-            return []
         q = (
             select(SpatialAnnotation, MediaAsset)
             .join(MediaAsset, SpatialAnnotation.media_id == MediaAsset.id)
-            .where(MediaAsset.project_id == proj.id)
             .order_by(SpatialAnnotation.created_at.desc())
-            .limit(limit)
         )
         if media_id:
             q = q.where(SpatialAnnotation.media_id == media_id)
         elif capture_session_id:
+            # La session définit le périmètre, comme pour son bilan
+            # (`sessions.session_media_ids`) : toutes ses vidéos, quel que
+            # soit leur projet, sans plafond. Le registre affichait
+            # « 0 observation sur cette session » à côté d'un bilan de 15
+            # poissons dont les vidéos n'étaient pas dans le projet du
+            # registre, et s'arrêtait à 500 sur une longue session.
             capture = session.get(CaptureSession, capture_session_id)
             wanted = session_media_ids(session, capture) if capture is not None else []
             if not wanted:
                 return []
             q = q.where(SpatialAnnotation.media_id.in_(wanted))
+        if not capture_session_id or media_id:
+            proj = session.scalar(select(Project).where(Project.name == project))
+            if not proj:
+                return []
+            q = q.where(MediaAsset.project_id == proj.id).limit(limit)
         if ann_id:
             q = q.where(SpatialAnnotation.id == ann_id)
         rows = session.execute(q).all()
@@ -1077,6 +1812,14 @@ def list_observations(
                     "label": kind.label if kind else key or "Événement",
                     "count": count,
                 })
+        # Compte unique des événements de chaque poisson (piste, poisson sans
+        # piste, anciens drapeaux) : le registre dit le même nombre que la
+        # fiche, la frise et le bilan.
+        from src.annodb.fish_events import events_by_annotation, tally as _tally
+
+        fish_events_by_ann = events_by_annotation(
+            session, (ann.id for ann, _media in rows),
+        )
         out = []
         # Offset par media, mis en cache : l'offset fige de la session prime,
         # le sync_frames.npy courant n'est qu'un repli (et se lit sur disque).
@@ -1088,6 +1831,20 @@ def list_observations(
                 frozen = frame_offset_for_media(session, mid)
                 offsets[mid] = frozen if frozen is not None else sync_offset
             return offsets[mid]
+
+        # Registre d'une session : la prise de chaque vidéo et son instant,
+        # écrits comme le bilan (« Prise 1 », « 00:30 »), pour un poisson
+        # d'une autre prise que celle qui est ouverte.
+        take_of_media: dict[str, str] = {}
+        if capture_session_id:
+            from src.annodb.session_summary import take_label as _take_label
+            from src.annodb.sessions import media_pairs as _media_pairs
+
+            for pair in _media_pairs(session, capture_session_id):
+                for mid in (pair.left_media_id, pair.right_media_id):
+                    if mid:
+                        take_of_media[mid] = _take_label(pair.position)
+        from src.annodb.session_summary import time_text as _time_text
 
         for ann, media in rows:
             if media_id is None and media_path:
@@ -1103,6 +1860,8 @@ def list_observations(
             row_ref = _normalize_frame_ref(getattr(ann, "frame_ref", None))
             out.append({
                 "ann_id": ann.id,
+                # Ordre d'enregistrement : le numéro stable du registre.
+                "created_at": ann.created_at.isoformat() if ann.created_at else "",
                 # Valeur telle qu'elle est stockee.
                 "frame_index": ann.frame_index,
                 # absolute | timeline_legacy — l'appelant doit convertir avant
@@ -1111,6 +1870,11 @@ def list_observations(
                 # Index absolu du fichier source, None si non convertible.
                 "frame_index_abs": _to_absolute(
                     ann.frame_index, row_ref, _offset_for(media.id),
+                ),
+                # Prise et instant, comme au bilan ("" hors session).
+                "take_label": take_of_media.get(media.id, ""),
+                "time_text": _time_text(
+                    _to_absolute(ann.frame_index, row_ref, _offset_for(media.id)), media.fps,
                 ),
                 "geometry_space": geom.get("space", ""),
                 "media_id": media.id,
@@ -1126,6 +1890,11 @@ def list_observations(
                 "position_y_mm": ann.position_y_mm,
                 "position_z_mm": ann.position_z_mm,
                 "geometry": geom,
+                # Doute confirmé à l'enregistrement de la longueur (vide sinon).
+                "measurement_check": dict(geom.get(MEASUREMENT_CHECK_KEY) or {}),
+                # Points A et B de la mesure (JSON, vide pour une mesure
+                # d'avant le 07/12/2026 : `measurement_points.stored_points`).
+                "measurement_points_json": getattr(ann, "measurement_points_json", None) or "",
                 "source": ann.source,
                 # Provenance et statut de relecture — immuables par ajout.
                 # Préserver SQL NULL : lui seul autorise le repli legacy
@@ -1145,18 +1914,124 @@ def list_observations(
                 "crop_path": getattr(ann, "crop_path", None) or "",
                 "behaviors": flags_by_annotation.get(ann.id, []),
                 "track_events": events_by_track.get(ann.track_id, []),
+                "event_tally": _tally(fish_events_by_ann.get(ann.id, [])),
                 **hier,
             })
         return out
 
 
-def count_observations(project: str = REGISTRY_PROJECT) -> int:
+# ── Trace du doute d'une longueur ──────────────────────────────────────────
+# Une longueur enregistrée malgré un doute (écart entre les vues, longueur
+# invraisemblable, calibration d'une autre résolution) en garde la trace. Aucun
+# champ de qualité n'existe sur `spatial_annotations` : la trace vit dans
+# `geometry_json`, sous cette clé, sans migration ; l'export des tables de la
+# session publie déjà ce JSON en entier. Une colonne dédiée
+# (`measurement_check_json TEXT NULL`) la remplacera quand une migration sera
+# prévue.
+MEASUREMENT_CHECK_KEY = "measurement_check"
+
+
+def _write_measurement_check(ann, check: Optional[dict]) -> None:
+    """Pose (dict non vide) ou retire (vide) la trace du doute d'une annotation."""
+    import json as _json
+
+    try:
+        geom = _json.loads(ann.geometry_json or "{}")
+    except (TypeError, ValueError):
+        geom = {}
+    if not isinstance(geom, dict):
+        return
+    if check:
+        geom[MEASUREMENT_CHECK_KEY] = dict(check)
+    elif MEASUREMENT_CHECK_KEY in geom:
+        geom.pop(MEASUREMENT_CHECK_KEY)
+    else:
+        return
+    ann.geometry_json = _json.dumps(geom)
+
+
+def set_measurement_check(ann_id: str, check: Optional[dict]) -> None:
+    """Trace du doute d'une longueur déjà écrite (`{}` l'efface)."""
+    from src.annodb.connection import session_scope
+    from src.annodb.models import SpatialAnnotation
+
+    _ensure_db()
+    with session_scope() as session:
+        ann = session.get(SpatialAnnotation, ann_id)
+        if not ann:
+            raise ValueError(f"Annotation introuvable: {ann_id}")
+        _write_measurement_check(ann, check or {})
+
+
+def _write_measurement_points(ann, points: Optional[dict]) -> None:
+    """Pose (dict non vide) ou efface (vide) les points A et B d'une mesure."""
+    from src.annodb.measurement_points import dumps_points
+
+    ann.measurement_points_json = dumps_points(points or None)
+
+
+def set_measurement_points(ann_id: str, points: Optional[dict]) -> None:
+    """Points A et B d'une longueur déjà écrite (`{}` les efface)."""
+    from src.annodb.connection import session_scope
+    from src.annodb.models import SpatialAnnotation
+
+    _ensure_db()
+    with session_scope() as session:
+        ann = session.get(SpatialAnnotation, ann_id)
+        if not ann:
+            raise ValueError(f"Annotation introuvable: {ann_id}")
+        _write_measurement_points(ann, points or {})
+
+
+def measured_prise_shifts(media_path: str, calibration_sha256: str = "") -> dict:
+    """Écarts gauche/droite des poissons mesurés de la prise ouverte (vue
+    gauche `media_path`), clés `("mesure", ann_id)`, à verser dans
+    `fish_controller._prise_shifts` à sa réouverture. Seuls comptent les points
+    posés sur les vues de la calibration `calibration_sha256` (si donnée).
+    Voir `annodb.measurement_points.measured_prise_shifts`."""
+    from src.annodb.connection import session_scope
+    from src.annodb.measurement_points import measured_prise_shifts as _shifts
+
+    _ensure_db()
+    media_id = resolve_media_id(media_path, create=False) if media_path else None
+    if not media_id:
+        return {}
+    with session_scope() as session:
+        return _shifts(session, media_id, calibration_sha256)
+
+
+def measured_shifts_by_calibration(media_path: str) -> dict:
+    """Les mêmes écarts, rangés par empreinte de calibration
+    (`{calibration_sha256: {("mesure", ann_id, xs): écart}}`) : lus dans le
+    fil de l'overlay à l'ouverture d'une prise, choisis par `fish_controller`
+    selon la calibration chargée au moment de servir ; `xs` y reconnaît un
+    poisson déjà compté pendant la séance."""
+    from src.annodb.connection import session_scope
+    from src.annodb.measurement_points import measured_shifts_by_calibration as _grouped
+
+    _ensure_db()
+    media_id = resolve_media_id(media_path, create=False) if media_path else None
+    if not media_id:
+        return {}
+    with session_scope() as session:
+        return _grouped(session, media_id, with_xs=True)
+
+
+def count_observations(project: Optional[str] = REGISTRY_PROJECT) -> int:
+    """Observations du projet, ou de toute la base avec `project=None`.
+
+    Le « N en base » de la page Donnees compte toute la base : le compte
+    d'une session ne filtre pas sur le projet (`list_observations`), un total
+    filtre restait sous lui (« 506 sur cette session, 1 en base »).
+    """
     from sqlalchemy import func, select
     from src.annodb.connection import session_scope
     from src.annodb.models import MediaAsset, Project, SpatialAnnotation
 
     _ensure_db()
     with session_scope() as session:
+        if project is None:
+            return session.scalar(select(func.count(SpatialAnnotation.id))) or 0
         proj = session.scalar(select(Project).where(Project.name == project))
         if not proj:
             return 0
@@ -1279,8 +2154,17 @@ def update_observation(
     position_y_mm: Optional[float] = None,
     position_z_mm: Optional[float] = None,
     reviewed_by: Optional[str] = None,
+    measurement_check: Optional[dict] = None,
+    measurement_points: Optional[dict] = None,
 ) -> dict[str, Optional[str]]:
     """Applique une determination humaine a une observation.
+
+    `measurement_check` accompagne une longueur : le doute confirmé (dict),
+    ou `{}` pour une longueur sans doute, qui efface l'ancien. `None` ne
+    touche pas à la trace (identification seule).
+    `measurement_points` : les points A et B qui ont donné cette longueur
+    (`annodb.measurement_points.build_points`), `{}` les efface, `None` n'y
+    touche pas.
 
     Poser un taxon = relire la ligne : `identification_status` passe a
     `identified`, ou a `unidentifiable` quand le taxon retenu est le noeud
@@ -1376,6 +2260,10 @@ def update_observation(
                 setattr(ann, attr, bool(value))
         if measurement_mm is not None:
             ann.measurement_mm = measurement_mm
+        if measurement_check is not None:
+            _write_measurement_check(ann, measurement_check)
+        if measurement_points is not None:
+            _write_measurement_points(ann, measurement_points)
         if position_x_mm is not None:
             ann.position_x_mm = position_x_mm
         if position_y_mm is not None:
@@ -1394,32 +2282,182 @@ def update_observation(
     return resolved
 
 
+def _insertable(values: dict[str, Any]) -> dict[str, Any]:
+    """Valeurs d'une ligne à remettre : un numéro automatique a pu resservir."""
+    out = dict(values)
+    if isinstance(out.get("id"), int):
+        out.pop("id")
+    return out
+
+
+def take_observation(ann_id: str) -> Optional[dict[str, Any]]:
+    """Supprime un poisson et ce qui n'existe que par lui : ses instants et
+    durées, et son trajet avec les durées qu'il porte (lot U). Un trajet que
+    porte encore un autre poisson reste entier. Rend de quoi tout remettre à
+    l'identique (`restore_observation`) ; None si le poisson n'existe plus."""
+    from sqlalchemy import func, select
+    from src.annodb.connection import session_scope
+    from src.annodb.fish_events import FishEvent, ensure_table
+    from src.annodb.models import (
+        SpatialAnnotation, SpatialBehaviorFlag, TaxonReferenceEmbedding, TemporalEvent,
+        Track, TrackSample,
+    )
+    from src.annodb.tracks import delete_track, recompute_track_taxonomy
+
+    taken: Optional[dict[str, Any]] = None
+    with session_scope(_ensure_db()) as session:
+        ann = session.get(SpatialAnnotation, ann_id)
+        if ann:
+            track_id = ann.track_id
+            taken = {"ann_id": str(ann_id), "annotation": _row_values(ann), "refs": [],
+                     "events": [], "flags": [], "track": None, "track_events": [],
+                     "samples": [], "shared_track": None, "external": -1}
+            for ref in session.query(TaxonReferenceEmbedding).filter_by(
+                spatial_annotation_id=ann_id
+            ):
+                taken["refs"].append(_row_values(ref))
+                session.delete(ref)
+            # Ses instants et durées posés sans piste partent avec lui.
+            ensure_table(session)
+            for row in session.scalars(
+                    select(FishEvent).where(FishEvent.spatial_annotation_id == str(ann_id))).all():
+                taken["events"].append(_row_values(row))
+                session.delete(row)
+            for flag in session.scalars(
+                    select(SpatialBehaviorFlag)
+                    .where(SpatialBehaviorFlag.spatial_annotation_id == str(ann_id))).all():
+                taken["flags"].append(_row_values(flag))
+                session.delete(flag)
+            session.flush()
+            session.delete(ann)
+            session.flush()
+
+            shared = track_id and session.scalar(
+                select(func.count(SpatialAnnotation.id))
+                .where(SpatialAnnotation.track_id == track_id))
+            track = session.get(Track, track_id) if track_id else None
+            if track is not None and not shared:
+                # Sans poisson, la piste et ses durées restaient comptées au
+                # bilan et partaient dans les exports de suivi.
+                taken["track"] = _row_values(track)
+                taken["external"] = int(track.external_track_id)
+                taken["track_events"] = [_row_values(e) for e in session.scalars(
+                    select(TemporalEvent).where(TemporalEvent.track_id == track_id)).all()]
+                taken["samples"] = [_row_values(s) for s in session.scalars(
+                    select(TrackSample).where(TrackSample.track_id == track_id)).all()]
+                delete_track(session, track_id, force=True)
+            else:
+                if track is not None:
+                    taken["shared_track"] = {
+                        "id": track_id, "taxon_node_id": track.taxon_node_id,
+                        "identification_status": track.identification_status}
+                recompute_track_taxonomy(session, track_id)
+    if taken is not None:
+        # La transaction est commitée : aucun ancien vecteur ne doit rester
+        # dans un centroïde déjà chargé en mémoire.
+        import fishial_gallery as fg
+
+        fg.rebuild_centroids()
+    return taken
+
+
+def restore_observation(taken: dict[str, Any]) -> bool:
+    """Remet le poisson supprimé par `take_observation`, à l'identique :
+    lui, ses événements, son trajet et ses images apprises. Faux s'il est
+    déjà revenu."""
+    from src.annodb.connection import session_scope
+    from src.annodb.fish_events import FishEvent, ensure_table
+    from src.annodb.models import (
+        SpatialAnnotation, SpatialBehaviorFlag, TaxonReferenceEmbedding, TemporalEvent,
+        Track, TrackSample,
+    )
+
+    with session_scope(_ensure_db()) as session:
+        if session.get(SpatialAnnotation, taken["ann_id"]) is not None:
+            return False
+        if taken.get("track") is not None and session.get(Track, taken["track"]["id"]) is None:
+            session.add(Track(**taken["track"]))
+            session.flush()
+            for values in taken.get("samples", []):
+                session.add(TrackSample(**_insertable(values)))
+            for values in taken.get("track_events", []):
+                session.add(TemporalEvent(**_insertable(values)))
+            session.flush()
+        values = dict(taken["annotation"])
+        if values.get("track_id") and session.get(Track, values["track_id"]) is None:
+            values["track_id"] = None   # piste retirée entre-temps
+        session.add(SpatialAnnotation(**values))
+        session.flush()
+        ensure_table(session)
+        for model, key in ((TaxonReferenceEmbedding, "refs"), (FishEvent, "events"),
+                           (SpatialBehaviorFlag, "flags")):
+            for row in taken.get(key, []):
+                session.add(model(**_insertable(row)))
+        session.flush()
+        shared = taken.get("shared_track")
+        track = session.get(Track, shared["id"]) if shared else None
+        if track is not None:
+            track.taxon_node_id = shared["taxon_node_id"]
+            track.identification_status = shared["identification_status"]
+            session.flush()
+    import fishial_gallery as fg
+
+    fg.rebuild_centroids()
+    return True
+
+
 def delete_observation(ann_id: str) -> None:
+    """Supprime un poisson sans retour (voir `take_observation`)."""
+    take_observation(ann_id)
+
+
+def observation_values(ann_id: str) -> Optional[dict[str, Any]]:
+    """L'état écrit d'un poisson, de quoi le remettre (`set_observation_values`)."""
     from src.annodb.connection import session_scope
     from src.annodb.models import SpatialAnnotation, TaxonReferenceEmbedding
 
     with session_scope(_ensure_db()) as session:
         ann = session.get(SpatialAnnotation, ann_id)
-        if ann:
-            track_id = ann.track_id
-            for ref in session.query(TaxonReferenceEmbedding).filter_by(
-                spatial_annotation_id=ann_id
-            ):
-                session.delete(ref)
-            session.delete(ann)
-            session.flush()
-            from src.annodb.tracks import recompute_track_taxonomy
+        if ann is None:
+            return None
+        return {"annotation": _row_values(ann),
+                "refs": [_row_values(r) for r in session.query(TaxonReferenceEmbedding)
+                         .filter_by(spatial_annotation_id=ann_id)]}
 
-            recompute_track_taxonomy(session, track_id)
-    # La transaction est commitée : aucun ancien vecteur ne doit rester dans
-    # un centroïde déjà chargé en mémoire.
+
+def set_observation_values(ann_id: str, state: dict[str, Any]) -> bool:
+    """Remet un poisson dans l'état rendu par `observation_values` : son
+    identification, sa longueur, ses images apprises. Son trajet recalcule
+    son espèce. Faux s'il n'existe plus."""
+    from src.annodb.connection import session_scope
+    from src.annodb.models import SpatialAnnotation, TaxonReferenceEmbedding
+    from src.annodb.tracks import recompute_track_taxonomy
+
+    with session_scope(_ensure_db()) as session:
+        ann = session.get(SpatialAnnotation, ann_id)
+        if ann is None:
+            return False
+        for name, value in state["annotation"].items():
+            if name not in ("id", "track_id"):
+                setattr(ann, name, value)
+        for ref in session.query(TaxonReferenceEmbedding).filter_by(spatial_annotation_id=ann_id):
+            session.delete(ref)
+        session.flush()
+        for row in state.get("refs", []):
+            session.add(TaxonReferenceEmbedding(**_insertable(row)))
+        session.flush()
+        recompute_track_taxonomy(session, ann.track_id)
     import fishial_gallery as fg
 
     fg.rebuild_centroids()
+    return True
 
 
-def ensure_fishial_taxonomy_if_needed() -> int:
-    """Synchronise le référentiel Madagascar et les espèces Fishial."""
+def ensure_fishial_taxonomy_if_needed(should_stop=None) -> int:
+    """Synchronise le référentiel Madagascar et les espèces Fishial.
+
+    `should_stop` : voir `seed_fishial.ensure_fishial_taxonomy`.
+    """
     from src.annodb.connection import session_scope
     from src.annodb.seed_fishial import ensure_fishial_taxonomy
 
@@ -1441,6 +2479,7 @@ def ensure_fishial_taxonomy_if_needed() -> int:
         return ensure_fishial_taxonomy(
             session,
             labels if labels.is_file() else None,
+            should_stop=should_stop,
         )
 
 
@@ -1681,6 +2720,10 @@ def resolve_track_db_id(
 # ne permettrait pas de distinguer « c'était déjà cette piste » de « cette
 # observation appartient à une autre piste, on n'a rien touché ».
 LINK_LINKED = "linked"
+# Source des pistes qu'écrit le suivi d'un poisson.
+FOLLOW_TRACK_SOURCE = "bytetrack"
+# Origine de sa première position : le cadre posé par la personne.
+FOLLOW_SEED_ORIGIN = "keyframe"
 LINK_ALREADY = "already"
 LINK_CONFLICT = "conflict"
 # Resultats de detach_observation_from_track. Meme raison qu'au-dessus : un
@@ -1845,16 +2888,27 @@ def list_event_types(
 
 
 def create_behavior_type(
-    label: str, scope: str, symbol: str = "●",
+    label: str, scope: str, symbol: str = "●", color: Optional[str] = None,
+    icon: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Crée un type depuis le formulaire nom + portée + pictogramme."""
+    """Crée un type depuis le formulaire nom + portée + pictogramme.
+
+    Sans couleur donnée, la première de la palette que le catalogue n'emploie
+    pas encore : dans la liste datée de la fiche, deux types se distinguent.
+    """
+    from sqlalchemy import select
     from src.annodb.connection import session_scope
-    from src.annodb.event_types import as_dict, create_event_type
+    from src.annodb.event_types import PALETTE, as_dict, create_event_type
+    from src.annodb.models import EventType
 
     _ensure_db()
     with session_scope() as session:
+        if not color:
+            used = {str(c or "").lower() for c in session.scalars(select(EventType.color))}
+            color = next((c for c in PALETTE if c.lower() not in used), PALETTE[0])
         return as_dict(create_event_type(
             session, label=label, scope=scope, symbol=(symbol or "●").strip() or "●",
+            color=color, icon=icon,
         ))
 
 
@@ -1872,6 +2926,21 @@ def set_behavior_shortcut(type_id: str, shortcut: str) -> dict[str, Any]:
     _ensure_db()
     with session_scope() as session:
         et = update_event_type(session, type_id, shortcut=shortcut)
+        if et is None:
+            raise ValueError(f"Comportement introuvable: {type_id}")
+        return as_dict(et)
+
+
+def set_behavior_look(
+    type_id: str, *, color: Optional[str] = None, icon: Optional[str] = None,
+) -> dict[str, Any]:
+    """Couleur et pictogramme de la pastille d'un type (réglages)."""
+    from src.annodb.connection import session_scope
+    from src.annodb.event_types import as_dict, update_event_type
+
+    _ensure_db()
+    with session_scope() as session:
+        et = update_event_type(session, type_id, color=color, icon=icon)
         if et is None:
             raise ValueError(f"Comportement introuvable: {type_id}")
         return as_dict(et)
@@ -2040,7 +3109,7 @@ def list_behavior_points(
     """
     from sqlalchemy import select
     from src.annodb.connection import session_scope
-    from src.annodb.event_types import is_point_scope
+    from src.annodb.event_types import icon_from, is_point_scope
     from src.annodb.events import list_events_for_media
     from src.annodb.frame_ref import to_absolute as _to_abs
     from src.annodb.models import Track
@@ -2088,6 +3157,7 @@ def list_behavior_points(
                 "event_type": ev_type,
                 "event_label": row.get("label", ev_type),
                 "event_symbol": row.get("symbol", "●") or "●",
+                "event_icon": icon_from(row),
                 "event_color": row.get("color", "#f59e0b") or "#f59e0b",
                 "author": ev.author,
             })
@@ -2145,7 +3215,7 @@ def list_grazing_intervals(
     """
     from sqlalchemy import select
     from src.annodb.connection import session_scope
-    from src.annodb.event_types import is_point_scope
+    from src.annodb.event_types import icon_from, is_point_scope
     from src.annodb.events import list_events_for_media
     from src.annodb.frame_ref import to_absolute as _to_abs
     from src.annodb.models import Track
@@ -2187,6 +3257,7 @@ def list_grazing_intervals(
                 "event_type": ev_type,
                 "event_label": type_rows.get(ev_type, {}).get("label", ev_type),
                 "event_symbol": type_rows.get(ev_type, {}).get("symbol", "●") or "●",
+                "event_icon": icon_from(type_rows.get(ev_type, {})),
                 "event_color": type_rows.get(ev_type, {}).get("color", "#f59e0b") or "#f59e0b",
                 "author": ev.author,
             })
@@ -2209,6 +3280,7 @@ def list_video_annotation_overlays(
     """
     from sqlalchemy import select
     from src.annodb.connection import session_scope
+    from src.annodb.event_types import icon_of
     from src.annodb.frame_ref import to_absolute as _to_abs
     from src.annodb.models import (
         EventType,
@@ -2306,6 +3378,7 @@ def list_video_annotation_overlays(
                     "key": flag.event_type,
                     "label": event_type.label,
                     "symbol": event_type.symbol or "●",
+                    "icon": icon_of(event_type),
                     "color": event_type.color or "#f59e0b",
                     "scope": "instant",
                 },
@@ -2325,6 +3398,380 @@ def delete_grazing_interval(event_id: str) -> None:
     with session_scope() as session:
         if not delete_temporal_event(session, event_id):
             raise ValueError(f"Intervalle introuvable: {event_id}")
+
+
+# ── Événements d'un poisson : instant, durée, lecture et compte uniques ──
+# Trois gestes de la fiche (« Marquer un instant », « Marquer une durée »,
+# « Suivre le poisson ») et une seule lecture (`src.annodb.fish_events`).
+# Un poisson suivi garde ses événements sur sa piste ; un poisson sans piste
+# les reçoit dans `fish_events`. Les deux sont datés.
+
+FISH_EVENT_KIND_TRACK = "track"
+FISH_EVENT_KIND_FISH = "fish"
+FISH_EVENT_KIND_FLAG = "flag"
+
+
+def _fish_event_write(
+    ann_id: str,
+    event_type: str,
+    frame_start: int,
+    frame_end: Optional[int],
+) -> dict[str, Any]:
+    from src.annodb.annotators import current_author_name
+    from src.annodb.connection import session_scope
+    from src.annodb.event_types import get_by_key, is_point_scope
+    from src.annodb.events import add_temporal_event
+    from src.annodb.fish_events import add_fish_event, events_by_annotation
+    from src.annodb.frame_ref import FRAME_REF_ABSOLUTE
+    from src.annodb.models import SpatialAnnotation
+
+    ann_id = str(ann_id or "").strip()
+    key = str(event_type or "").strip()
+    if not ann_id:
+        raise ValueError("Choisissez d'abord un poisson")
+    _ensure_db()
+    with session_scope() as session:
+        ann = session.get(SpatialAnnotation, ann_id)
+        if ann is None:
+            raise ValueError("Poisson introuvable : enregistrez-le d'abord")
+        kind = get_by_key(session, key)
+        if kind is None or not kind.is_active:
+            raise ValueError(f"Comportement indisponible : {key or '(vide)'}")
+        point = is_point_scope(kind.scope)
+        start = max(0, int(frame_start))
+        end = start if frame_end is None else max(0, int(frame_end))
+        if end < start:
+            start, end = end, start
+        if point and frame_end is not None and end != start:
+            raise ValueError(f"{kind.label} se marque à un instant")
+        if not point and frame_end is None:
+            raise ValueError(f"{kind.label} se marque sur une durée : début puis fin")
+        if point:
+            # Deux appuis sur la même image ne font pas deux bouchées.
+            for event in events_by_annotation(session, [ann_id])[ann_id]:
+                if event["key"] == key and event["frame_start"] == start:
+                    raise ValueError(f"{kind.label} déjà marquée sur cette image")
+        if ann.track_id:
+            ev = add_temporal_event(
+                session,
+                track_id=ann.track_id,
+                frame_start=start,
+                frame_end=end,
+                event_type=key,
+                source="manual",
+                author=current_author_name(session),
+                confidence=1.0,
+                frame_ref=FRAME_REF_ABSOLUTE,
+            )
+            return {"event_id": ev.id, "kind": FISH_EVENT_KIND_TRACK,
+                    "label": kind.label, "frame_start": start, "frame_end": end}
+        row = add_fish_event(
+            session,
+            annotation_id=ann_id,
+            event_type=key,
+            frame_start=start,
+            frame_end=None if point else end,
+        )
+        return {"event_id": row.id, "kind": FISH_EVENT_KIND_FISH,
+                "label": kind.label, "frame_start": start, "frame_end": end}
+
+
+def add_fish_instant(ann_id: str, event_type: str, frame_abs: int) -> dict[str, Any]:
+    """Pose un instant daté sur un poisson enregistré, avec ou sans piste.
+
+    Plusieurs bouchées par poisson sont possibles (une par image) : c'est la
+    différence avec l'ancien drapeau, unique et sans date.
+    """
+    return _fish_event_write(ann_id, event_type, frame_abs, None)
+
+
+def add_fish_duration(
+    ann_id: str, event_type: str, frame_start_abs: int, frame_end_abs: int,
+) -> dict[str, Any]:
+    """Pose une durée datée (début, fin) sur un poisson, sans suivi obligatoire."""
+    return _fish_event_write(ann_id, event_type, frame_start_abs, frame_end_abs)
+
+
+def _fish_event_row(session, event_id: str, kind: str):
+    """Ligne en base d'un événement de la liste datée, None si absente."""
+    from src.annodb.fish_events import FishEvent, ensure_table
+    from src.annodb.models import SpatialBehaviorFlag, TemporalEvent
+
+    if kind == FISH_EVENT_KIND_TRACK:
+        return session.get(TemporalEvent, event_id)
+    if kind == FISH_EVENT_KIND_FISH:
+        ensure_table(session)
+        return session.get(FishEvent, event_id)
+    if kind == FISH_EVENT_KIND_FLAG:
+        # « flag:<observation>:<type> » : l'ancien drapeau n'a pas d'id.
+        parts = event_id.split(":", 2)
+        return session.get(SpatialBehaviorFlag, (parts[1], parts[2])) if len(parts) == 3 else None
+    return None
+
+
+def take_fish_event(event_id: str, kind: str, ann_id: str = "") -> Optional[dict[str, Any]]:
+    """Retire un événement de la liste datée, quelle que soit son origine, et
+    rend de quoi le remettre tel quel (`restore_fish_event`) ; None s'il
+    n'existe plus."""
+    from sqlalchemy import inspect
+    from src.annodb.connection import session_scope
+
+    event_id = str(event_id or "").strip()
+    if not event_id:
+        return None
+    _ensure_db()
+    with session_scope() as session:
+        row = _fish_event_row(session, event_id, kind)
+        if row is None:
+            return None
+        values = {attr.key: getattr(row, attr.key) for attr in inspect(row).mapper.column_attrs}
+        session.delete(row)
+        session.flush()
+        taken = {"event_id": event_id, "kind": kind, "ann_id": str(ann_id or ""),
+                 "model": type(row), "values": values}
+        if kind == FISH_EVENT_KIND_TRACK and int(values["frame_end"]) > int(values["frame_start"]):
+            # Un suivi retiré emporte son trajet : sinon il reste dessiné.
+            taken["trajectory"] = _take_trajectory(
+                session, str(values["track_id"]), int(values["frame_start"]),
+                int(values["frame_end"]))
+        return taken
+
+
+def _row_values(row) -> dict[str, Any]:
+    from sqlalchemy import inspect
+
+    return {attr.key: getattr(row, attr.key) for attr in inspect(row).mapper.column_attrs}
+
+
+def _take_trajectory(session, track_id: str, frame_start: int, frame_end: int,
+                     *, whole: bool = False) -> dict[str, Any]:
+    """Retire les positions de la piste nées de la plage retirée, et la piste
+    elle-même quand plus rien ne la porte ; rend de quoi tout remettre
+    (`_restore_trajectory`).
+
+    Restent en place les positions que couvre un autre événement de la piste
+    (second broutage du même poisson) ; la piste reste tant qu'il lui reste
+    une position ou un événement. `whole` (croix de « Trajet ») : toutes les
+    positions.
+    """
+    from sqlalchemy import select
+    from src.annodb.models import SpatialAnnotation, TemporalEvent, Track, TrackSample
+    from src.annodb.tracks import refresh_track_bounds
+
+    out: dict[str, Any] = {"track_id": track_id, "samples": [], "track": None,
+                           "annotations": [], "external": -1}
+    track = session.get(Track, track_id)
+    if track is None:
+        return out
+    out["external"] = int(track.external_track_id)
+    others = session.execute(
+        select(TemporalEvent.frame_start, TemporalEvent.frame_end)
+        .where(TemporalEvent.track_id == track_id)).all()
+    query = select(TrackSample).where(TrackSample.track_id == track_id)
+    if not whole:
+        query = query.where(TrackSample.frame_index >= frame_start,
+                            TrackSample.frame_index <= frame_end)
+    for sample in session.scalars(query).all():
+        frame = int(sample.frame_index)
+        if any(int(a) <= frame <= int(b) for a, b in others):
+            continue
+        values = _row_values(sample)
+        values.pop("id", None)     # numéro automatique : peut avoir resservi
+        out["samples"].append(values)
+        session.delete(sample)
+    session.flush()
+    left = session.scalar(select(TrackSample.id).where(TrackSample.track_id == track_id).limit(1))
+    if left is not None or others:
+        refresh_track_bounds(session, track_id)
+        return out
+    out["track"] = _row_values(track)   # avant de détacher : espèce comprise
+    for ann in session.scalars(
+            select(SpatialAnnotation).where(SpatialAnnotation.track_id == track_id)).all():
+        out["annotations"].append(str(ann.id))
+        ann.track_id = None
+    session.flush()
+    session.delete(track)
+    session.flush()
+    return out
+
+
+def _restore_trajectory(session, taken: dict[str, Any]) -> None:
+    from src.annodb.models import SpatialAnnotation, Track, TrackSample
+    from src.annodb.tracks import refresh_track_bounds
+
+    track_id = str(taken["track_id"])
+    if taken.get("track") is not None and session.get(Track, track_id) is None:
+        session.add(Track(**taken["track"]))
+        session.flush()
+    if session.get(Track, track_id) is None:
+        raise ValueError("La piste de ce trajet n'existe plus")
+    for values in taken.get("samples", []):
+        session.add(TrackSample(**values))
+    session.flush()
+    for ann_id in taken.get("annotations", []):
+        ann = session.get(SpatialAnnotation, ann_id)
+        if ann is not None and not ann.track_id:
+            ann.track_id = track_id
+    session.flush()
+    if taken.get("track") is not None:
+        # Bornes et espèce telles qu'elles étaient : les valeurs gardées.
+        track = session.get(Track, track_id)
+        for name in ("first_frame", "last_frame", "taxon_node_id", "identification_status"):
+            setattr(track, name, taken["track"].get(name))
+        session.flush()
+    else:
+        refresh_track_bounds(session, track_id)
+
+
+def take_bare_track(track_id: str) -> Optional[dict[str, Any]]:
+    """Croix de la ligne « Trajet » : la piste part avec ses positions quand
+    rien d'autre ne la porte (aucun événement, aucun autre poisson). None
+    sinon : l'appelant détache seulement le poisson."""
+    from sqlalchemy import select
+    from src.annodb.connection import session_scope
+    from src.annodb.models import SpatialAnnotation, TemporalEvent, Track
+
+    track_id = str(track_id or "").strip()
+    if not track_id:
+        return None
+    _ensure_db()
+    with session_scope() as session:
+        if session.get(Track, track_id) is None:
+            return None
+        if session.scalar(select(TemporalEvent.id)
+                          .where(TemporalEvent.track_id == track_id).limit(1)) is not None:
+            return None
+        linked = session.scalars(
+            select(SpatialAnnotation.id).where(SpatialAnnotation.track_id == track_id)).all()
+        if len(linked) > 1:
+            return None
+        return _take_trajectory(session, track_id, 0, 0, whole=True)
+
+
+def restore_bare_track(taken: dict[str, Any]) -> bool:
+    """Remet la piste retirée par `take_bare_track`. Faux si elle est là."""
+    from src.annodb.connection import session_scope
+    from src.annodb.models import Track
+
+    _ensure_db()
+    with session_scope() as session:
+        if session.get(Track, str(taken["track_id"])) is not None:
+            return False
+        _restore_trajectory(session, taken)
+        return True
+
+
+def purge_orphan_tracks(media_path: str, project: str = REGISTRY_PROJECT) -> int:
+    """Retire les trajets de suivi de cette vidéo que rien ne porte : aucun
+    poisson rattaché, aucun événement. Un suivi supprimé laissait le sien
+    (avant le 17/12/2026), encore dessiné en lecture et parti dans les
+    exports. Seuls les trajets nés du suivi d'un poisson sont visés : leur
+    première position est le cadre posé par la personne (image clé). Une
+    piste d'une autre origine (détection en série, import), même sans
+    poisson, n'est pas touchée. Rend le nombre de pistes retirées."""
+    from sqlalchemy import delete as sa_delete, select
+    from src.annodb.connection import session_scope
+    from src.annodb.models import SpatialAnnotation, TemporalEvent, Track, TrackSample
+
+    media_id = resolve_media_id(media_path, project=project)
+    if not media_id:
+        return 0
+    _ensure_db()
+    with session_scope() as session:
+        unheld = session.scalars(
+            select(Track.id).where(
+                Track.media_id == media_id,
+                Track.source == FOLLOW_TRACK_SOURCE,
+                ~select(SpatialAnnotation.id)
+                .where(SpatialAnnotation.track_id == Track.id).exists(),
+                ~select(TemporalEvent.id)
+                .where(TemporalEvent.track_id == Track.id).exists(),
+            )).all()
+        orphans = [
+            track_id for track_id in unheld
+            if session.scalar(
+                select(TrackSample.origin).where(TrackSample.track_id == track_id)
+                .order_by(TrackSample.frame_index).limit(1)) == FOLLOW_SEED_ORIGIN]
+        if not orphans:
+            return 0
+        session.execute(sa_delete(TrackSample).where(TrackSample.track_id.in_(orphans)))
+        session.execute(sa_delete(Track).where(Track.id.in_(orphans)))
+        session.flush()
+        return len(orphans)
+
+
+def restore_fish_event(taken: dict[str, Any]) -> bool:
+    """Remet l'événement retiré par `take_fish_event`, identique, avec le
+    trajet parti avec lui. Faux s'il est déjà revenu ; une piste ou un
+    poisson disparus entre-temps lèvent."""
+    from src.annodb.connection import session_scope
+
+    _ensure_db()
+    with session_scope() as session:
+        if _fish_event_row(session, taken["event_id"], taken["kind"]) is not None:
+            return False
+        if taken.get("trajectory"):
+            _restore_trajectory(session, taken["trajectory"])
+        session.add(taken["model"](**taken["values"]))
+        session.flush()
+        return True
+
+
+def remove_fish_event(event_id: str, kind: str, ann_id: str = "") -> bool:
+    """Retire un événement de la liste datée, quelle que soit son origine."""
+    return take_fish_event(event_id, kind, ann_id) is not None
+
+
+def fish_event_overview(ann_ids, max_gap: Optional[int] = None) -> dict[str, dict[str, Any]]:
+    """Par poisson : événements datés, compte par type et nombre total.
+
+    C'est la lecture unique : fiche, frise, registre et bilan la partagent.
+    Avec `max_gap` (trou de suivi toléré, en images), chaque durée dit l'état
+    de son trajet (`state`, `track_end`) et `bare_track` décrit le trajet d'un
+    poisson suivi qui n'a aucune durée.
+    """
+    from src.annodb.connection import session_scope
+    from src.annodb.fish_events import SCOPE_INTERVAL, count_events, mark_trajectories
+    from src.annodb.models import SpatialAnnotation, Track, TrackSample
+
+    ids = [str(a) for a in (ann_ids or []) if a]
+    if not ids:
+        return {}
+    _ensure_db()
+    with session_scope() as session:
+        out = {ann_id: count_events(session, annotation_ids=[ann_id]) for ann_id in ids}
+        if max_gap is None:
+            return out
+        from sqlalchemy import func, select
+
+        for ann_id, overview in out.items():
+            mark_trajectories(session, overview["events"], max_gap)
+            overview["bare_track"] = None
+            ann = session.get(SpatialAnnotation, ann_id)
+            track = session.get(Track, ann.track_id) if ann is not None and ann.track_id else None
+            if track is None or any(e["scope"] == SCOPE_INTERVAL for e in overview["events"]):
+                continue
+            first, last = session.execute(
+                select(func.min(TrackSample.frame_index), func.max(TrackSample.frame_index))
+                .where(TrackSample.track_id == track.id)).one()
+            if first is not None:
+                overview["bare_track"] = {
+                    "track_id": track.id, "external": int(track.external_track_id),
+                    "frame_start": int(first), "frame_end": int(last)}
+        return out
+
+
+def media_event_overview(media_ids) -> dict[str, Any]:
+    """Tous les événements de médias (bilan) : mêmes règles que par poisson."""
+    from src.annodb.connection import session_scope
+    from src.annodb.fish_events import count_events
+
+    ids = [str(m) for m in (media_ids or []) if m]
+    if not ids:
+        return {"events": [], "tally": [], "total": 0, "summary": ""}
+    _ensure_db()
+    with session_scope() as session:
+        return count_events(session, media_ids=ids)
 
 
 def is_manual_grazing_frame(

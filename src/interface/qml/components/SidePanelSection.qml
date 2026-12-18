@@ -46,12 +46,14 @@ Rectangle {
                     color: root.attention ? Theme.warn : Theme.text
                     elide: Text.ElideRight
                 }
-                Text {
+                SessionBar.Glyph {
                     visible: root.collapsible
-                    text: "›"
+                    Layout.preferredWidth: Theme.sz(16)
+                    Layout.preferredHeight: Theme.sz(16)
+                    name: "chevronRight"
                     rotation: root._open ? 90 : 0
-                    color: Theme.textMuted
-                    font.pixelSize: 18
+                    tint: Theme.textMuted
+                    Behavior on rotation { NumberAnimation { duration: Theme.motionBase; easing.type: Theme.easeOut } }
                 }
                 InfoDot { text: root.info }
             }

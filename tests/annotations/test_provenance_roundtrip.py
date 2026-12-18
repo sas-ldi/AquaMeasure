@@ -37,7 +37,7 @@ class ProvenanceRoundTripTest(TempDbCase):
 
         import fish_annotate as fa
 
-        fa.create_annotator("Pierrick", "0000-0002-1825-0097")
+        fa.create_annotator("Camille", "0000-0002-1825-0097")
 
     def _add_model_box(self):
         import fish_annotate as fa
@@ -67,7 +67,7 @@ class ProvenanceRoundTripTest(TempDbCase):
         self.assertAlmostEqual(ann.confidence, 0.83)
         self.assertEqual(ann.identification_status, "unreviewed")
         # Plus jamais 'operator' en dur.
-        self.assertEqual(ann.author, "Pierrick")
+        self.assertEqual(ann.author, "Camille")
         self.assertIsNone(ann.reviewed_by)
 
     def test_validation_taxon_passe_a_identified_sans_perdre_le_modele(self):
@@ -77,7 +77,7 @@ class ProvenanceRoundTripTest(TempDbCase):
         fa.update_observation(out["ann_id"], family_text="Acanthuridae")
         ann = self._row(out["ann_id"])
         self.assertEqual(ann.identification_status, "identified")
-        self.assertEqual(ann.reviewed_by, "Pierrick")
+        self.assertEqual(ann.reviewed_by, "Camille")
         self.assertIsNotNone(ann.reviewed_at)
         self.assertEqual(ann.source, "model")
         # La provenance survit a la validation — regle d'or de la phase 1.
@@ -96,7 +96,7 @@ class ProvenanceRoundTripTest(TempDbCase):
         fa.update_observation(out["ann_id"], taxon_node_id=na_id)
         ann = self._row(out["ann_id"])
         self.assertEqual(ann.identification_status, "unidentifiable")
-        self.assertEqual(ann.reviewed_by, "Pierrick")
+        self.assertEqual(ann.reviewed_by, "Camille")
         self.assertIsNotNone(ann.reviewed_at)
         self.assertEqual(ann.source, "model")
         self.assertEqual(ann.model_id, "aquameasure-family")
@@ -149,7 +149,7 @@ class ProvenanceRoundTripTest(TempDbCase):
         row = next(r for r in fa.list_observations() if r["ann_id"] == out["ann_id"])
         self.assertEqual(row["source"], "model")
         self.assertEqual(row["identification_status"], "identified")
-        self.assertEqual(row["reviewed_by"], "Pierrick")
+        self.assertEqual(row["reviewed_by"], "Camille")
         self.assertEqual(row["model_id"], "aquameasure-family")
         self.assertAlmostEqual(row["model_conf_threshold"], 0.3)
 

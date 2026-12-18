@@ -10,7 +10,7 @@ Popup {
     focus: true
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
     padding: Theme.spaceLg
-    width: Math.min(480, Overlay.overlay ? Overlay.overlay.width - Theme.spaceXl * 2 : 480)
+    width: Theme.dialogWidth(480, parent ? parent.width : 0)
 
     onAboutToShow: {
         const o = Overlay.overlay
@@ -68,14 +68,24 @@ Popup {
             Layout.fillWidth: true
             AppLabel {
                 Layout.fillWidth: true
-                text: qsTr("Générer la mire ChArUco")
+                text: qsTr("Générer la mire")
                 font.pixelSize: Theme.fontTitle
                 font.weight: Font.DemiBold
             }
-            AppButton {
-                text: "✕"
-                implicitWidth: 36
+            // Croix dessinée : « ✕ » sortait en carré vide (absent de la police).
+            Button {
+                id: printCloseIcon
+                objectName: "printCharucoCloseIcon"
+                implicitWidth: 32
                 implicitHeight: 32
+                padding: 8
+                Accessible.name: qsTr("Fermer")
+                contentItem: WorkspaceIcon { name: "close"; tint: Theme.textMuted }
+                background: Rectangle {
+                    radius: Theme.radiusSm
+                    color: printCloseIcon.hovered ? Theme.surfaceHover : Theme.panel2
+                    border.color: printCloseIcon.activeFocus ? Theme.accent : Theme.border2
+                }
                 onClicked: dlg.close()
             }
         }
@@ -118,35 +128,32 @@ Popup {
                 value: Math.round(Settings.charucoSquareLengthMm * 10)
                 Layout.preferredWidth: 132
                 Layout.alignment: Qt.AlignRight
-                textFromValue: (v, locale) => (v / 10).toFixed(1)
-                valueFromText: (text, locale) => Math.round(parseFloat(text) * 10)
+                textFromValue: tenthsText
+                valueFromText: tenthsValue
                 onValueModified: Settings.charucoSquareLengthMm = value / 10
             }
 
             AppLabel { text: qsTr("Marqueur (mm)"); Layout.fillWidth: true }
             RowLayout {
-                Layout.preferredWidth: 132
                 Layout.alignment: Qt.AlignRight
-                spacing: 4
+                spacing: Theme.s1
                 AppSpinBox {
                     Layout.fillWidth: true
                     from: 1; to: 10000
                     value: Math.round(Settings.charucoMarkerLengthMm * 10)
-                    textFromValue: (v, locale) => (v / 10).toFixed(1)
-                    valueFromText: (text, locale) => Math.round(parseFloat(text) * 10)
+                    textFromValue: tenthsText
+                    valueFromText: tenthsValue
                     onValueModified: Settings.charucoMarkerLengthMm = value / 10
                 }
                 AppButton {
                     text: qsTr("Auto")
-                    implicitHeight: 32
-                    implicitWidth: 48
                     onClicked: dlg.autoMarker()
                 }
             }
 
             AppLabel { text: qsTr("Feuille"); Layout.fillWidth: true }
             AppComboBox {
-                Layout.preferredWidth: 220
+                Layout.preferredWidth: Theme.sidePanelWidth
                 Layout.alignment: Qt.AlignRight
                 model: pagePresets.map(p => p.label)
                 currentIndex: dlg.pagePresetIdx
@@ -219,24 +226,15 @@ Popup {
             }
         }
 
-        RowLayout {
+        // La croix ferme : une seule action en pied de fenêtre.
+        AppButton {
             Layout.fillWidth: true
             Layout.topMargin: Theme.spaceSm
-            spacing: Theme.spaceSm
-            AppButton {
-                text: qsTr("Fermer")
-                fill: true
-                onClicked: dlg.close()
-            }
-            AppButton {
-                text: qsTr("Télécharger PNG…")
-                primary: true
-                fill: true
-                enabled: dlg.fits
-                onClicked: {
-                    Calib.exportCharucoBoardPng(dlg.pageW, dlg.pageH, dlg.dpi)
-                }
-            }
+            text: qsTr("Télécharger PNG…")
+            primary: true
+            fill: true
+            enabled: dlg.fits
+            onClicked: Calib.exportCharucoBoardPng(dlg.pageW, dlg.pageH, dlg.dpi)
         }
     }
 }

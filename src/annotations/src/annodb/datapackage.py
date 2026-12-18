@@ -45,10 +45,9 @@ RESOURCE_PROFILE = "tabular-data-resource"
 # de Frictionless attend un « T » séparateur, ce que nous n'écrivons pas.
 DATETIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 
-# Une cellule vide se lit comme « donnée absente ». Attention : « NA » n'est
-# **pas** une valeur manquante ici - c'est une détermination taxonomique
-# revendiquée (« l'observateur n'a pas pu descendre à ce rang »), et la
-# confondre avec un trou fausserait toute analyse.
+# Une cellule vide se lit comme « donnée absente ». Un rang taxonomique non
+# déterminé sort vide (règle du 29/11) : `identification_state` dit s'il est
+# « à identifier » ou « non identifiable » (choix NA explicite).
 MISSING_VALUES = [""]
 
 # TODO(client) - la licence de diffusion n'a pas encore été tranchée
@@ -125,12 +124,18 @@ _FRAME_FIELDS = [
 _TAXON_FIELDS = [
     _field(
         "family", "string",
-        "Famille déterminée, ou « NA » si l'observateur n'a pas pu descendre à "
-        "ce rang. « NA » est une information, pas une donnée manquante.",
+        "Famille déterminée ; vide si ce rang n'est pas déterminé "
+        "(voir identification_state).",
     ),
-    _field("genus", "string", "Genre déterminé, ou « NA »."),
-    _field("species", "string", "Espèce déterminée, ou « NA »."),
-    _field("common_name", "string", "Nom vernaculaire de l'espèce, ou « NA »."),
+    _field("genus", "string", "Genre déterminé ; vide sinon."),
+    _field("species", "string", "Espèce déterminée ; vide sinon."),
+    _field("common_name", "string", "Nom vernaculaire de l'espèce ; vide sinon."),
+    _field(
+        "identification_state", "string",
+        "« identifié », « à identifier » (enregistré sans espèce, à reprendre "
+        "plus tard) ou « non identifiable » (NA choisi explicitement). Une "
+        "espèce vide ne dit pas laquelle des deux : cette colonne le dit.",
+    ),
 ]
 
 

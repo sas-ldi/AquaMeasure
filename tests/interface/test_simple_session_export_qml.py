@@ -42,6 +42,14 @@ class SimpleSessionExportQmlTest(unittest.TestCase):
         os.environ["FISH_VISION_DB"] = str(root / "annotations.db")
         os.environ["AQUAMEASURE_STORAGE_CONFIG"] = str(root / "storage.json")
         os.environ["FISH_VISION_SETTINGS"] = str(root / "settings.json")
+        # Créer une session range et vide l'établi (camera_parameters/) :
+        # jamais celui du dépôt pendant un test.
+        from src.util import paths
+
+        cam = root / "camera_parameters"
+        cam.mkdir()
+        cls._orig_cam_dir = paths.camera_params_dir
+        paths.camera_params_dir = staticmethod(lambda: cam)
 
         cls.qml_root = app_main._prepare_qml_module(APP_ROOT)
         cls.controller = AppController()
@@ -87,6 +95,9 @@ class SimpleSessionExportQmlTest(unittest.TestCase):
             connection._engine = None
             connection._SessionLocal = None
         connection._migrated_paths.clear()
+        from src.util import paths
+
+        paths.camera_params_dir = cls._orig_cam_dir
         if cls.old_db is None:
             os.environ.pop("FISH_VISION_DB", None)
         else:
@@ -130,7 +141,8 @@ class SimpleSessionExportQmlTest(unittest.TestCase):
         nav_qml = (
             APP_ROOT / "qml" / "components" / "DataSubTabBar.qml"
         ).read_text(encoding="utf-8")
-        self.assertIn('qsTr("Session")', nav_qml)
+        # Lot S : Données est l'écran d'export, l'onglet le dit.
+        self.assertIn('qsTr("Export")', nav_qml)
         self.assertIn('qsTr("Fishial")', nav_qml)
         self.assertNotIn('qsTr("Explorateur")', nav_qml)
         self.assertNotIn('qsTr("Pistes")', nav_qml)
@@ -145,13 +157,28 @@ class SimpleSessionExportQmlTest(unittest.TestCase):
         export_qml = (
             APP_ROOT / "qml" / "pages" / "data" / "DataExportTab.qml"
         ).read_text(encoding="utf-8")
-        self.assertIn("Exporter en COCO", export_qml)
-        self.assertIn("COCO - détection", export_qml)
-        self.assertIn("COCO-VID - tracking", export_qml)
-        self.assertIn("CSV - données de session", export_qml)
+        self.assertIn("Exporter les images des poissons", export_qml)
+        # Lot X (27/11/2026) : trois choix lisibles, dans leur composant.
+        self.assertIn("TrainingExportChoices", export_qml)
+        choices_qml = (
+            APP_ROOT / "qml" / "components" / "TrainingExportChoices.qml"
+        ).read_text(encoding="utf-8")
+        self.assertIn("Tableaux (CSV)", choices_qml)
+        # Lot S : la carte se nomme « Détection (YOLO / COCO) » ; ce qu'on
+        # obtient est dit dessous, le détail des formats reste dans la bulle.
+        self.assertIn('label: qsTr("Détection (YOLO / COCO)")', choices_qml)
+        self.assertIn("Les images des poissons et leurs cadres, pour réentraîner la détection.", choices_qml)
+        self.assertIn('label: qsTr("Suivi et comportements")', choices_qml)
+        self.assertIn("pour réentraîner le suivi.", choices_qml)
+        self.assertIn("formats COCO et YOLO", choices_qml)
+        self.assertIn("formats COCO-VID et MOTChallenge", choices_qml)
+        self.assertNotIn("—", choices_qml)
         self.assertNotIn("—", export_qml)
-        self.assertIn("GridLayout", export_qml)
-        self.assertIn("columns: width >= 420 ? 3 : 2", export_qml)
+        # Lot S : plus de bilan (ni sa grille de compteurs) dans l'export ;
+        # les quatre paquets sont des cartes, deux par rangée.
+        self.assertNotIn("columns: width >= 420 ? 3 : 2", export_qml)
+        self.assertIn("cards: true", export_qml)
+        self.assertIn("GridLayout", choices_qml)
         self.assertNotIn("Inclure le suivi", export_qml)
         self.assertNotIn("exportDbCoco", export_qml)
         self.assertNotIn("exportSessionCrops", export_qml)
@@ -203,7 +230,6 @@ class SimpleSessionExportQmlTest(unittest.TestCase):
         for object_name in (
             "sessionExportFormatSelector",
             "sessionExportButton",
-            "openFishialButton",
             "advancedExportSettingsButton",
         ):
             item = window.findChild(QObject, object_name)
@@ -242,11 +268,14 @@ class SimpleSessionExportQmlTest(unittest.TestCase):
                 button = window.findChild(QObject, "sessionExportButton")
                 scroller = window.findChild(QObject, "dataExportScrollView")
                 flick = scroller.property("contentItem")
-                self.assertGreater(flick.property("contentHeight"), flick.property("height"))
+                # Lot S : plus de bilan des espèces dans l'export ; quarante
+                # espèces n'y ajoutent rien, le bouton reste à l'écran.
+                texts = [str(t.property("text")) for t in window.findChildren(QObject) if t.property("text")]
+                self.assertFalse([t for t in texts if "Espèce de démonstration" in t])
                 origin = button.mapToItem(window.contentItem(), QPointF(0, 0))
                 self.assertGreaterEqual(origin.y(), 0)
                 self.assertLessEqual(origin.y() + button.property("height"), height)
-                flick.setProperty("contentY", flick.property("contentHeight") - flick.property("height"))
+                flick.setProperty("contentY", max(0, flick.property("contentHeight") - flick.property("height")))
                 QTest.qWait(30)
                 self.assertEqual(button.mapToItem(window.contentItem(), QPointF(0, 0)), origin)
                 window.findChild(QObject, "advancedExportSettingsButton").clicked.emit()
@@ -295,6 +324,100 @@ class SimpleSessionExportQmlTest(unittest.TestCase):
         window.close()
         window.deleteLater()
         component.deleteLater()
+
+    def test_export_incomplet_jamais_annonce_comme_reussi(self):
+        # Recette du 29/11 : YOLO sans entraînement, la fenêtre disait
+        # « La session a bien été exportée ».
+        component = QQmlComponent(self.engine)
+        component.setData(
+            b"""
+                import QtQuick
+                import QtQuick.Window
+                import AquaMeasure
+                Window {
+                    width: 1440; height: 900
+                    DataExportTab { anchors.fill: parent }
+                }
+            """,
+            QUrl("inline:session-export-incomplete.qml"),
+        )
+        while component.isLoading():
+            QTest.qWait(20)
+        window = component.create()
+        self.assertIsNotNone(window, [str(error) for error in component.errors()])
+        window.show()
+        QTest.qWait(40)
+        pro = self.controller.proTools()
+        dialog = window.findChild(QObject, "sessionExportSuccessDialog")
+        lead = window.findChild(QObject, "sessionExportDialogLead")
+        status = window.findChild(QObject, "sessionExportStatus")
+        reason = ("Export incomplet : validation et test vides (COCO et YOLO). "
+                  "1 image écartée de YOLO : un poisson n'y est pas identifié.")
+        pro._set_last_export("success", 0, "C:/exports/session-incomplete", kind="session",
+                             warning=(reason, ""), incomplete=True)
+        QTest.qWait(80)
+        self.assertTrue(dialog.property("visible"))
+        self.assertEqual(dialog.property("title"), "Export incomplet")
+        self.assertNotIn("bien été exportée", lead.property("text"))
+        self.assertNotIn("Export terminé", status.property("text"))
+        warning = window.findChild(QObject, "sessionExportDialogWarning")
+        self.assertEqual(warning.property("text"), reason)
+        dialog.close()
+        pro._set_last_export("success", 0, "C:/exports/session-complete", kind="session")
+        QTest.qWait(80)
+        self.assertEqual(dialog.property("title"), "Export terminé")
+        self.assertIn("bien été exportée", lead.property("text"))
+        dialog.close()
+        window.close()
+        window.deleteLater()
+        component.deleteLater()
+
+    def test_confirmation_d_export_contenue_dans_la_page(self):
+        # Recette du 27/10/2026 : la fenêtre « Export terminé » débordait à
+        # droite de la page (chemin du dossier très long, bord coupé).
+        long_dir = ("C:/Users/utilisateur/AppData/Local/Temp/essai/" + "dossier-tres-long-" * 6
+                    + "/data/exports/session_R_cif_Nord_-_matin_plong_e_1_csv_20261027_030349")
+        for width, height in ((1366, 800), (1920, 1080), (2560, 1440)):
+            with self.subTest(width=width):
+                component = QQmlComponent(self.engine)
+                component.setData((
+                    'import QtQuick\nimport QtQuick.Window\nimport AquaMeasure\n'
+                    f'Window {{ width: {width}; height: {height}\n'
+                    '  Row { anchors.fill: parent\n'
+                    '    Item { width: parent.width * 0.66; height: parent.height }\n'
+                    '    DataExportTab { width: parent.width * 0.34; height: parent.height } } }'
+                ).encode(), QUrl("inline:session-export-contained.qml"))
+                while component.isLoading():
+                    QTest.qWait(20)
+                window = component.create()
+                self.assertIsNotNone(window, [str(error) for error in component.errors()])
+                window.show()
+                QTest.qWait(40)
+                dialog = window.findChild(QObject, "sessionExportSuccessDialog")
+                self.controller.proTools()._set_last_export(
+                    "success", 0, f"{long_dir}-{width}", kind="session",
+                )
+                QTest.qWait(150)
+                self.assertTrue(dialog.property("visible"))
+                content = dialog.property("contentItem")
+                origin = content.mapToScene(QPointF(0, 0))
+                left = origin.x() - dialog.property("leftPadding")
+                right = left + dialog.property("width")
+                # Qt plaque une fenêtre trop large contre le bord droit : on
+                # exige une fenêtre centrée, à distance des deux bords.
+                margin = 24
+                self.assertGreaterEqual(left, margin, width)
+                self.assertLessEqual(right, width - margin, width)
+                self.assertLessEqual(abs((left + right) / 2 - width / 2), 2, width)
+                self.assertGreaterEqual(origin.y(), 0)
+                self.assertLessEqual(origin.y() + content.height(), height)
+                label = window.findChild(QObject, "sessionExportDirectoryLabel")
+                self.assertLessEqual(label.property("width"), dialog.property("width"))
+                dialog.close()
+                window.close()
+                window.deleteLater()
+                component.deleteLater()
+                QTest.qWait(20)
 
     def test_nouvelle_session_vide_reellement_le_contexte_visible(self):
         data = self.controller.data()

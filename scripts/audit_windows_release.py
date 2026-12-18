@@ -17,7 +17,7 @@ def audit_qt_runtime(root: Path) -> None:
     """
     qt = root / "PySide6"
     imports = set()
-    for qml in (root / "aquameasure-pyside/qml").rglob("*.qml"):
+    for qml in (root / "interface/qml").rglob("*.qml"):
         for line in qml.read_text(encoding="utf-8").splitlines():
             parts = line.split()
             if len(parts) >= 2 and parts[0] == "import" and parts[1].startswith("Qt"):

@@ -43,7 +43,7 @@ ColumnLayout {
 
     StatusBanner {
         Layout.fillWidth: true
-        message: qsTr("pyserial absent - installez les dépendances (pip install pyserial)")
+        message: qsTr("Liaison avec la carte non installée sur ce PC (composant pyserial manquant) : réinstallez AquaMeasure.")
         level: "warn"
         visible: !Device.serialAvailable
     }
@@ -181,17 +181,6 @@ ColumnLayout {
                     Layout.alignment: Qt.AlignVCenter
                     onClicked: Device.refreshPorts()
                 }
-            }
-
-            AppLabel {
-                Layout.fillWidth: true
-                visible: Device.portDetailText.length > 0
-                text: Device.portDetailText
-                font.pixelSize: Theme.fontCaption
-                font.family: Theme.monoFamily
-                color: Theme.textDim
-                wrapMode: Text.WordWrap
-                lineHeight: 1.35
             }
 
             RowLayout {

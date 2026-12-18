@@ -128,6 +128,7 @@ CREATE TABLE IF NOT EXISTS event_types (
     label       TEXT NOT NULL,
     color       TEXT NOT NULL DEFAULT '#f59e0b',
     symbol      TEXT NOT NULL DEFAULT '●',
+    icon        TEXT,
     shortcut    TEXT,
     scope       TEXT NOT NULL DEFAULT 'interval',
     description TEXT,

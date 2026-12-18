@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import sys
+import threading
 from bisect import bisect_left
 from pathlib import Path
 from typing import Optional
@@ -57,6 +58,8 @@ class PeckController(QObject):
     # l'egalite avec l'image courante.
     # x, y (espace de l'image affichee), symbole, couleur, libelle.
     peckPopped = Signal(float, float, str, str, str)
+    # Relecture faite hors du fil de l'interface, rendue à ce fil-ci.
+    _snapshotRead = Signal(object)
 
     def __init__(self, measure: QObject, data: QObject, fish: QObject | None = None,
                  parent=None):
@@ -87,9 +90,32 @@ class PeckController(QObject):
         # images : on regarde l'intervalle franchi, pas l'image courante.
         self._last_pop_frame = -1
 
+        # Piste calée depuis la fiche d'un poisson (et non choisie à la main
+        # dans la liste des pistes) : elle suit la fiche, et la quitte quand
+        # la fiche se ferme. Avant, « Fermer la fiche » laissait le marquage
+        # armé sur l'ancienne piste (relevé du 27/11, lot E1).
+        self._selected_from_fish = False
+
+        # Relecture hors du fil (`refreshLater`) : une seule à la fois, la
+        # dernière demande gagne. Chaque relecture faite ici même (geste,
+        # écriture) avance son numéro : un résultat lu avant elle n'est
+        # jamais posé par-dessus.
+        self._read_gens = {"types": 0, "tracks": 0, "markers": 0}
+        self._snapshot_lock = threading.Lock()
+        self._snapshot_wanted: dict | None = None
+        self._snapshot_running = False
+        self._snapshot_thread = None
+        self._snapshotRead.connect(self._apply_snapshot)
         measure.frameIndexChanged.connect(self.frameChanged)
         measure.frameIndexChanged.connect(self._on_frame_advanced)
         measure.leftVideoChanged.connect(self._on_video_changed)
+        for name, slot in (("selectedAnnIdChanged", self._on_fish_changed),
+                           ("selectedEventsChanged", self._on_fish_changed),
+                           ("fishEventsWritten", self._after_fish_events_written),
+                           ("typesCatalogChanged", self.loadPointTypes)):
+            signal = getattr(data, name, None)
+            if signal is not None and hasattr(signal, "connect"):
+                signal.connect(slot)
         if hasattr(measure, "overlaySpaceChanged"):
             measure.overlaySpaceChanged.connect(self.frameChanged)
 
@@ -101,13 +127,18 @@ class PeckController(QObject):
             if candidate.is_dir() and str(candidate) not in sys.path:
                 sys.path.insert(0, str(candidate))
 
+    @staticmethod
+    def _find_db_path() -> Optional[Path]:
+        """Base d'annotations si elle existe (lève si annotations manque)."""
+        from src.annodb.connection import get_db_path
+
+        path = get_db_path()
+        return path if path.is_file() else None
+
     def _db_path(self) -> Optional[Path]:
         try:
             self._ensure_fv()
-            from src.annodb.connection import get_db_path
-
-            path = get_db_path()
-            return path if path.is_file() else None
+            return self._find_db_path()
         except Exception as exc:
             self._logs.append(f"[!] Bouchees : base indisponible ({exc})")
             return None
@@ -121,6 +152,9 @@ class PeckController(QObject):
             self.statusTextChanged.emit()
 
     def _on_video_changed(self) -> None:
+        # Une relecture de l'ancienne vidéo encore en vol n'est plus posée.
+        self._read_gens["tracks"] += 1
+        self._read_gens["markers"] += 1
         self._selected = ""
         self._sample_frames = []
         self._sample_boxes = []
@@ -161,6 +195,13 @@ class PeckController(QObject):
     @Property(str, notify=typesChanged)
     def typeSymbol(self):
         return self._current_type().get("symbol", "●") or "●"
+
+    @Property(str, notify=typesChanged)
+    def typeIcon(self):
+        """Pictogramme de la pastille du type courant (lu par EventSymbol)."""
+        from src.annodb.event_types import icon_from
+
+        return icon_from(self._current_type())
 
     @Property(str, notify=typesChanged)
     def typeColor(self):
@@ -258,14 +299,22 @@ class PeckController(QObject):
 
     @Slot()
     def loadPointTypes(self):
+        self._read_gens["types"] += 1
         try:
-            import fish_annotate as fa
-
             self._ensure_fv()
-            rows = fa.list_point_event_types(active_only=True)
+            rows = self._read_point_types()
         except Exception as exc:
             self._logs.append(f"[!] Types ponctuels : {exc}")
             return
+        self._apply_types(rows)
+
+    @staticmethod
+    def _read_point_types() -> list[dict]:
+        import fish_annotate as fa
+
+        return fa.list_point_event_types(active_only=True)
+
+    def _apply_types(self, rows: list[dict]) -> None:
         self._types = rows
         if not any(row.get("key") == self._type_key for row in rows):
             self._type_key = rows[0].get("key", "") if rows else ""
@@ -289,13 +338,166 @@ class PeckController(QObject):
 
     @Slot()
     def refresh(self):
-        """Relit catalogue, pistes et marqueurs — a l'ouverture de la page."""
+        """Relit catalogue, pistes et marqueurs, tout de suite (gestes, tests)."""
         self.loadPointTypes()
         self._reload_tracks()
         self._reload_markers()
 
+    @Slot()
+    def refreshLater(self):
+        """La même relecture, hors du fil de l'interface.
+
+        Changement de prise et entrée dans Mesure : `refresh()` lisait la base
+        sur le fil de l'interface (~280 ms par bascule, relevé du 29/11/2026).
+        Le résultat n'est posé que s'il est encore celui de la vidéo, de la
+        piste choisie et des relectures faites entre-temps.
+        """
+        media, path = self._media_id(), self._video_path()
+        if not media or not path:
+            # Pas de vidéo ou vidéo inconnue de la base : aucune piste à lire,
+            # et aucun fil lancé pour rien (fermeture de prise, fin de test).
+            self._read_gens["tracks"] += 1
+            self._read_gens["markers"] += 1
+            if self._tracks:
+                self._tracks = []
+                self.tracksChanged.emit()
+            if self._markers or self._video_marker_count:
+                self._markers = []
+                self._video_marker_count = 0
+                self.markersChanged.emit()
+                self.frameChanged.emit()
+            return
+        self._ensure_fv()
+        request = {
+            "gens": dict(self._read_gens),
+            "media": media,
+            "path": path,
+            "selected": self._selected,
+        }
+        with self._snapshot_lock:
+            self._snapshot_wanted = request
+            if self._snapshot_running:
+                return
+            self._snapshot_running = True
+        from src.controllers.data_controller import _start_worker
+
+        self._snapshot_thread = _start_worker(self._snapshot_worker)
+
+    def waitRefreshed(self, timeout: float = 5.0) -> bool:  # noqa: N802
+        """Attend la relecture en vol (tests, fermeture)."""
+        thread = self._snapshot_thread
+        if thread is not None and getattr(thread, "is_alive", lambda: False)():
+            thread.join(max(0.0, float(timeout)))
+        return not self._snapshot_running
+
+    def _media_id(self) -> str:
+        return str(getattr(self._data, "mediaId", "") or "")
+
+    def _snapshot_worker(self) -> None:
+        """Fil de travail : relit tant qu'une demande attend."""
+        while True:
+            with self._snapshot_lock:
+                request, self._snapshot_wanted = self._snapshot_wanted, None
+                if request is None:
+                    self._snapshot_running = False
+                    return
+            from src.controllers.data_controller import _release_db_connections
+            from src.controllers.fish_controller import worker_db_pool
+
+            pool = worker_db_pool()
+            try:
+                result = self._read_snapshot(request)
+            except Exception as exc:  # noqa: BLE001 - le fil ne meurt jamais en vol
+                result = {**request, "types_error": str(exc), "tracks_error": str(exc)}
+            finally:
+                _release_db_connections(pool)
+            try:
+                self._snapshotRead.emit(result)
+            except RuntimeError:  # contrôleur détruit entre-temps
+                with self._snapshot_lock:
+                    self._snapshot_running = False
+                return
+
+    def _read_snapshot(self, request: dict) -> dict:
+        """Lectures en base de `refresh()`, sans rien toucher à l'écran."""
+        out = dict(request)
+        try:
+            if self._find_db_path() is None:
+                # Base effacée entre-temps : surtout ne pas la recréer.
+                out["tracks"] = None
+                return out
+        except Exception as exc:  # noqa: BLE001
+            out["types_error"] = out["tracks_error"] = str(exc)
+            return out
+        try:
+            out["types"] = self._read_point_types()
+        except Exception as exc:  # noqa: BLE001 - rendu à l'interface
+            out["types_error"] = str(exc)
+        try:
+            out["tracks"] = self._read_tracks(request["media"], request["path"])
+        except Exception as exc:  # noqa: BLE001
+            out["tracks_error"] = str(exc)
+        if request["path"] and request["selected"]:
+            try:
+                out["markers"] = self._read_markers(request["path"], request["selected"])
+            except Exception as exc:  # noqa: BLE001
+                out["markers_error"] = str(exc)
+        return out
+
+    @Slot(object)
+    def _apply_snapshot(self, result: dict) -> None:
+        """Pose ce qui est encore juste ; le reste a été relu entre-temps."""
+        if result.get("path") != self._video_path() or result.get("media") != self._media_id():
+            return
+        gens = result.get("gens") or {}
+        if gens.get("types") == self._read_gens["types"]:
+            if "types_error" in result:
+                self._logs.append(f"[!] Types ponctuels : {result['types_error']}")
+            elif "types" in result:
+                self._apply_types(result["types"])
+        if gens.get("tracks") == self._read_gens["tracks"]:
+            if "tracks_error" in result:
+                self._logs.append(f"[!] Pistes a annoter : {result['tracks_error']}")
+                self._tracks = []
+                self.tracksChanged.emit()
+            else:
+                self._apply_tracks(result["tracks"])
+        if gens.get("markers") != self._read_gens["markers"] or result.get("selected") != self._selected:
+            return
+        before = (list(self._markers), self._video_marker_count)
+        if "markers_error" in result:
+            self._logs.append(f"[!] Marqueurs : {result['markers_error']}")
+            self._markers = []
+        elif "markers" in result:
+            rows, total = result["markers"]
+            self._set_markers(rows, total)
+        else:
+            self._markers = []
+        # Rien de neuf : pas de relecture en chaîne des pastilles de la fiche.
+        if (self._markers, self._video_marker_count) != before:
+            self.markersChanged.emit()
+            self.frameChanged.emit()
+
+    def _read_tracks(self, media_id: str, path: str):
+        """(pistes, marqueurs de la vidéo), ou None sans media ni base."""
+        if not media_id or not path:
+            return None
+        db_path = self._find_db_path()
+        if db_path is None:
+            return None
+        import fish_annotate as fa
+
+        from src.annodb.connection import session_scope
+        from src.annodb.tracks import track_overview
+
+        with session_scope(db_path) as session:
+            rows = track_overview(session, media_id)
+        points = fa.list_behavior_points(path)
+        return rows, points
+
     def _reload_tracks(self) -> None:
-        media_id = str(getattr(self._data, "mediaId", "") or "")
+        self._read_gens["tracks"] += 1
+        media_id = self._media_id()
         path = self._video_path()
         if not media_id or not path:
             self._tracks = []
@@ -307,20 +509,20 @@ class PeckController(QObject):
             self.tracksChanged.emit()
             return
         try:
-            import fish_annotate as fa
-
-            from src.annodb.connection import session_scope
-            from src.annodb.tracks import track_overview
-
-            with session_scope(db_path) as session:
-                rows = track_overview(session, media_id)
-            points = fa.list_behavior_points(path)
+            read = self._read_tracks(media_id, path)
         except Exception as exc:
             self._logs.append(f"[!] Pistes a annoter : {exc}")
             self._tracks = []
             self.tracksChanged.emit()
             return
+        self._apply_tracks(read)
 
+    def _apply_tracks(self, read) -> None:
+        if read is None:
+            self._tracks = []
+            self.tracksChanged.emit()
+            return
+        rows, points = read
         per_track: dict[str, int] = {}
         for row in points:
             key = str(row.get("track_db_id") or "")
@@ -415,12 +617,20 @@ class PeckController(QObject):
             self._set_status("Piste inconnue sur cette vidéo")
             return
         self._selected = track_id
+        self._selected_from_fish = not bool(seek)
         # Le seek qui suit change l'image courante : sans cette remise a zero
         # le premier saut aurait declenche le pop d'un marqueur qu'on n'a pas
         # traverse, simplement parce qu'on a change de piste.
         self._last_pop_frame = -1
         self._load_samples(track_id)
-        self._reload_markers()
+        after_paint = getattr(self.parent(), "after_paint", None)
+        if seek or not callable(after_paint):
+            self._reload_markers()
+        else:
+            # Ciblage depuis la fiche (clic d'une ligne du registre) : la ligne
+            # et la fiche s'affichent d'abord, les marqueurs de la piste
+            # ensuite (70 ms lus en base, tour du 18/12/2026).
+            after_paint(lambda: self._selected == track_id and self._reload_markers())
         self._pin_trail(track_id)
         if seek:
             self.seekToFrame(self._nearest_sample_frame(self._current_abs_frame()))
@@ -441,8 +651,32 @@ class PeckController(QObject):
                 return
         self._set_status(f"Piste #{external_id} sans positions enregistrées")
 
+    def _on_fish_changed(self) -> None:
+        """La piste suit la fiche : calée à l'ouverture, lâchée à la fermeture.
+
+        Ce calage vivait dans TrackPeckPanel (QML), donc seulement quand ce
+        bloc était affiché. Il est ici, une fois pour toutes : un poisson suivi
+        ouvert = sa piste visée (frise teintée, clic sur le cadre pointillé) ;
+        plus de poisson ouvert = plus rien d'armé.
+        """
+        ann_id = str(getattr(self._data, "selectedAnnId", "") or "")
+        track_id = str(getattr(self._data, "selectedTrackDbId", "") or "") if ann_id else ""
+        if track_id:
+            if self._selected != track_id:
+                self.selectTrack(track_id, False)
+            return
+        if self._selected and (self._selected_from_fish or ann_id):
+            self.clearSelection()
+
+    def _after_fish_events_written(self) -> None:
+        """Un instant posé depuis la fiche sur la piste : marqueurs relus."""
+        self._reload_markers()
+        self._reload_tracks()
+
     @Slot()
     def clearSelection(self):
+        self._read_gens["markers"] += 1
+        self._selected_from_fish = False
         self._selected = ""
         self._sample_frames = []
         self._sample_boxes = []
@@ -629,7 +863,7 @@ class PeckController(QObject):
         self.peckPopped.emit(
             (float(box.get("x_min", 0.0)) + float(box.get("x_max", 0.0))) * 0.5,
             (float(box.get("y_min", 0.0)) + float(box.get("y_max", 0.0))) * 0.5,
-            str(row.get("symbol") or "●"),
+            str(row.get("icon") or "") or self.typeIcon,
             str(row.get("color") or "#f59e0b"),
             str(row.get("label") or ""),
         )
@@ -686,6 +920,7 @@ class PeckController(QObject):
         return self._status
 
     def _reload_markers(self) -> None:
+        self._read_gens["markers"] += 1
         path = self._video_path()
         if not path or not self._selected:
             self._markers = []
@@ -693,17 +928,28 @@ class PeckController(QObject):
             self.frameChanged.emit()
             return
         try:
-            import fish_annotate as fa
-
             self._ensure_fv()
-            rows = fa.list_behavior_points(path, track_db_id=self._selected)
-            total = len(fa.list_behavior_points(path))
+            rows, total = self._read_markers(path, self._selected)
         except Exception as exc:
             self._logs.append(f"[!] Marqueurs : {exc}")
             self._markers = []
             self.markersChanged.emit()
             self.frameChanged.emit()
             return
+        self._set_markers(rows, total)
+        self.markersChanged.emit()
+        self.frameChanged.emit()
+
+    @staticmethod
+    def _read_markers(path: str, track_id: str) -> tuple[list[dict], int]:
+        """Marqueurs de la piste, et total des marqueurs de la vidéo."""
+        import fish_annotate as fa
+
+        rows = fa.list_behavior_points(path, track_db_id=track_id)
+        total = len(fa.list_behavior_points(path))
+        return rows, total
+
+    def _set_markers(self, rows: list[dict], total: int) -> None:
         out = []
         for row in rows:
             frame_abs = row.get("frame_abs")
@@ -718,14 +964,13 @@ class PeckController(QObject):
                 "typeKey": row["event_type"],
                 "label": row["event_label"],
                 "symbol": row["event_symbol"],
+                "icon": row.get("event_icon") or "",
                 "color": row["event_color"],
                 "author": row.get("author") or "",
             })
         out.sort(key=lambda item: item["frameAbs"])
         self._markers = out
         self._video_marker_count = total
-        self.markersChanged.emit()
-        self.frameChanged.emit()
 
     @Slot(result=bool)
     def markAtCurrentFrame(self) -> bool:

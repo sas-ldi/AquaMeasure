@@ -24,16 +24,18 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
-from .identification import authoritative_identification_clause
+from sqlalchemy import event, inspect as sa_inspect
+
 from .models import (
+    Calibration,
     CaptureSession,
     FrameAbundance,
     MediaAsset,
+    SessionCalibration,
+    SessionExport,
+    SessionMediaFolder,
     SessionMediaPair,
     SpatialAnnotation,
-    SpatialBehaviorFlag,
-    TemporalEvent,
-    TaxonNode,
     Track,
 )
 
@@ -53,6 +55,23 @@ STATUS_LABELS: Dict[str, str] = {
 
 # Ordre d'affichage : ce qui reste à faire d'abord.
 _STATUS_ORDER = {status: i for i, status in enumerate(STATUSES)}
+
+# Brouillon : la session créée d'office quand des poissons sont enregistrés
+# sans session ouverte. Il se reconnaît à son identifiant, que personne ne
+# peut renommer, et jamais à son seul nom : une vraie session renommée
+# « Brouillon du ... » ne doit pas recevoir de prises. Aucune colonne neuve :
+# le modèle n'a pas de champ dédié (à proposer à l'équipe qui tient
+# `models.py` : `sessions.kind`).
+DRAFT_ID_PREFIX = "brouillon-"
+
+
+def new_draft_id() -> str:
+    """Identifiant d'un brouillon neuf : le marqueur, puis un UUID."""
+    return f"{DRAFT_ID_PREFIX}{uuid.uuid4()}"
+
+
+def is_draft_id(session_id: Optional[str]) -> bool:
+    return str(session_id or "").startswith(DRAFT_ID_PREFIX)
 
 _DATE_FORMATS = (
     "%Y-%m-%d %H:%M:%S",
@@ -91,6 +110,125 @@ def date_iso(value: Optional[datetime]) -> str:
 
 def status_label(status: Optional[str]) -> str:
     return STATUS_LABELS.get((status or "").strip(), STATUS_LABELS[STATUS_PLANNED])
+
+
+def is_due_to_start(status: Optional[str], session_date: Any, today: Any = None) -> bool:
+    """Une session « À venir » dont le jour est arrivé (aujourd'hui ou passé).
+
+    Au premier travail réel (vidéos de la mire chargées, prise ajoutée), une
+    telle session passe « En cours » : la laisser « À venir » la classait
+    parmi les sorties à préparer alors qu'on est en train de la traiter. Une
+    session datée d'un jour futur reste « À venir » (préparation anticipée).
+    """
+    if (status or "").strip() != STATUS_PLANNED:
+        return False
+    when = parse_date(session_date)
+    if when is None:
+        return True
+    day = parse_date(today) if today is not None else datetime.now()
+    if day is None:
+        day = datetime.now()
+    return when.date() <= day.date()
+
+
+def _record_export_stamps(db: Session, _flush_context: Any, _instances: Any) -> None:
+    """Date du passage d'une session à « Exportée » (`session_exports`).
+
+    Le noyau d'export pose le statut lui-même (`export_core`) : ce crochet de
+    la base note le moment, sans toucher aux exporteurs. Une session déjà
+    exportée qui a changé depuis repasse « En cours » (`reopen_modified_exports`),
+    l'export suivant la remet « Exportée » et la date suit. Une suppression ne
+    laisse aucune date : un poisson ou un événement retiré d'une session
+    exportée la repasse « En cours » ici, au moment même.
+    """
+    _reopen_on_deletions(db)
+    for obj in list(db.dirty):
+        if not isinstance(obj, CaptureSession) or obj.status != STATUS_EXPORTED:
+            continue
+        if not sa_inspect(obj).attrs.status.history.has_changes():
+            continue
+        with db.no_autoflush:
+            stamp = db.get(SessionExport, obj.id)
+        now = datetime.utcnow()
+        if stamp is None:
+            db.add(SessionExport(session_id=obj.id, exported_at=now))
+        else:
+            stamp.exported_at = now
+
+
+def _deleted_media_id(db: Session, obj: Any) -> Optional[str]:
+    """Vidéo d'un poisson ou d'un événement supprimé (None : autre chose)."""
+    from .fish_events import FishEvent
+    from .models import SpatialBehaviorFlag, TemporalEvent
+
+    if isinstance(obj, (SpatialAnnotation, FishEvent)):
+        return obj.media_id
+    if isinstance(obj, TemporalEvent):
+        track = db.get(Track, obj.track_id) if obj.track_id else None
+        return track.media_id if track is not None else None
+    if isinstance(obj, SpatialBehaviorFlag):
+        ann = db.get(SpatialAnnotation, obj.spatial_annotation_id)
+        return ann.media_id if ann is not None else None
+    return None
+
+
+def _reopen_on_deletions(db: Session) -> None:
+    """Session exportée dont un poisson ou un événement part : « En cours » (F7)."""
+    if not db.deleted:
+        return
+    with db.no_autoflush:
+        media_ids = {m for m in (_deleted_media_id(db, obj) for obj in list(db.deleted)) if m}
+        for media_id in media_ids:
+            capture = find_session_for_media(db, media_id)
+            if capture is not None and capture.status == STATUS_EXPORTED:
+                capture.status = STATUS_ACTIVE
+                capture.updated_at = datetime.utcnow()
+
+
+event.listen(Session, "before_flush", _record_export_stamps)
+
+
+def last_modification(db: Session, media_ids: List[str]) -> Optional[datetime]:
+    """Dernier poisson posé ou corrigé, ou dernier événement posé, sur ces vidéos."""
+    if not media_ids:
+        return None
+    from .fish_events import FishEvent
+
+    stamps = list(db.execute(
+        select(func.max(SpatialAnnotation.created_at), func.max(SpatialAnnotation.updated_at))
+        .where(SpatialAnnotation.media_id.in_(media_ids))
+    ).one())
+    try:
+        stamps.append(db.scalar(
+            select(func.max(FishEvent.created_at)).where(FishEvent.media_id.in_(media_ids))
+        ))
+    except Exception:  # noqa: BLE001 - table absente d'une base ancienne
+        pass
+    known = [s for s in stamps if isinstance(s, datetime)]
+    return max(known) if known else None
+
+
+def reopen_modified_exports(db: Session) -> List[str]:
+    """Sessions « Exportées » modifiées depuis leur export : « En cours » (F7).
+
+    Un poisson ajouté ou corrigé, ou un événement posé, après l'export rend
+    l'export incomplet : la session ne doit plus dire « Exportée ». Sans date
+    d'export notée (base d'avant le 07/12/2026), la date de modification de
+    la session, que l'export pose, en tient lieu. Rend les sessions rouvertes.
+    """
+    reopened: List[str] = []
+    for capture in db.scalars(select(CaptureSession).where(CaptureSession.status == STATUS_EXPORTED)):
+        stamp_row = db.get(SessionExport, capture.id)
+        stamp = stamp_row.exported_at if stamp_row is not None else capture.updated_at
+        newest = last_modification(db, session_media_ids(db, capture))
+        if stamp is None or newest is None or newest <= stamp:
+            continue
+        capture.status = STATUS_ACTIVE
+        capture.updated_at = datetime.utcnow()
+        reopened.append(capture.id)
+    if reopened:
+        db.flush()
+    return reopened
 
 
 def _require(text: Any, field_label: str) -> str:
@@ -220,6 +358,100 @@ def assert_media_free(
     )
 
 
+def take_number(position: Any) -> int:
+    """Numéro d'une prise : sa position figée à l'ajout, plus un.
+
+    Il ne change jamais (F12, 07/12/2026) : retirer ou déplacer une prise
+    laisse un trou visible plutôt que de renuméroter les suivantes. C'est
+    aussi le `pair_number` des exports.
+    """
+    return int(position or 0) + 1
+
+
+# Nom libre d'une prise : borné, sur une ligne (barre, listes, bilan).
+TAKE_NAME_MAX = 60
+# Entre le nom d'une prise et l'heure de début de sa vidéo.
+TAKE_TIME_SEPARATOR = " · "
+TAKE_TIME_FORMAT = "%H:%M"
+
+
+def clean_take_name(name: Any) -> str:
+    """Nom saisi, sur une ligne et borné ; "" rend la prise à son numéro."""
+    return " ".join(str(name or "").split())[:TAKE_NAME_MAX].strip()
+
+
+def take_start_text(started_at: Any) -> str:
+    """« 08:52 » : l'heure de début de la vidéo, "" si elle n'est pas connue."""
+    when = parse_date(started_at) if started_at else None
+    return when.strftime(TAKE_TIME_FORMAT) if when is not None else ""
+
+
+def take_label(position: Any, name: Any = "", started_at: Any = None) -> str:
+    """Nom d'une prise, le même partout : « Prise 3 · 08:52 ».
+
+    « Prise 3 » vient du bilan (`session_summary.take_label`) ; un nom donné
+    le remplace, l'heure de début de la vidéo reste ajoutée quand elle est
+    connue (elle départage deux prises du même nom).
+    """
+    from .session_summary import take_label as summary_label
+
+    base = clean_take_name(name) or summary_label(int(position or 0))
+    hour = take_start_text(started_at)
+    return f"{base}{TAKE_TIME_SEPARATOR}{hour}" if hour else base
+
+
+def pair_label(pair: SessionMediaPair) -> str:
+    """Nom affiché d'une prise enregistrée (`take_label`)."""
+    return take_label(pair.position, getattr(pair, "name", ""), getattr(pair, "started_at", None))
+
+
+def rename_media_pair(db: Session, pair_id: str, name: Any) -> Optional[CaptureSession]:
+    """Nomme une prise ; un nom vide lui rend son numéro. None : prise partie."""
+    pair = db.get(SessionMediaPair, pair_id)
+    if pair is None:
+        return None
+    pair.name = clean_take_name(name) or None
+    pair.updated_at = datetime.utcnow()
+    db.flush()
+    return db.get(CaptureSession, pair.session_id)
+
+
+def set_pair_start(db: Session, pair_id: str, started_at: Optional[datetime]) -> bool:
+    """Retient l'heure de début de la vidéo d'une prise ; vrai si elle change."""
+    pair = db.get(SessionMediaPair, pair_id)
+    if pair is None or pair.started_at == started_at:
+        return False
+    pair.started_at = started_at
+    db.flush()
+    return True
+
+
+def label_summary_takes(db: Session, summary: Dict[str, Any]) -> Dict[str, Any]:
+    """Pose le nom des prises (`pair_label`) sur un bilan, prises et poissons.
+
+    Bilan de plusieurs sessions : ``take_label`` y est le nom de la session,
+    le nom de la prise est dans ``pair_label``.
+    """
+    labels: Dict[str, str] = {}
+
+    def label_of(pair_id: Any) -> str:
+        key = str(pair_id or "")
+        if key and key not in labels:
+            pair = db.get(SessionMediaPair, key)
+            labels[key] = pair_label(pair) if pair is not None else ""
+        return labels.get(key, "")
+
+    for take in summary.get("takes") or []:
+        label = label_of(take.get("pair_id"))
+        if label:
+            take["label"] = label
+    for fish in summary.get("fish") or []:
+        label = label_of(fish.get("pair_id"))
+        if label:
+            fish["pair_label" if "pair_label" in fish else "take_label"] = label
+    return summary
+
+
 def media_pairs(db: Session, session_id: str) -> List[SessionMediaPair]:
     """Prises d'une session dans leur ordre d'ajout."""
     return list(db.scalars(
@@ -251,6 +483,51 @@ def session_media_ids(db: Session, session_or_id: CaptureSession | str) -> List[
                 seen.add(media_id)
                 out.append(media_id)
     return out
+
+
+def session_annotations_query(db: Session, session_or_id: CaptureSession | str):
+    """Les observations d'une session : toutes celles de ses vidéos, quel que
+    soit le projet de la vidéo, sans plafond. LA règle de comptage : le bilan
+    (`session_summary`), le registre (`fish_annotate.list_observations`) et
+    la page Données la lisent ; rend None pour une session sans vidéo."""
+    from .models import SpatialAnnotation
+
+    media_ids = session_media_ids(db, session_or_id)
+    if not media_ids:
+        return None
+    return select(SpatialAnnotation).where(SpatialAnnotation.media_id.in_(media_ids))
+
+
+def session_operator(db: Session, session_or_id: CaptureSession | str) -> str:
+    """Opérateur d'une session pour les exports.
+
+    Celui de la session (l'annotateur identifié à sa création), sinon
+    l'annotateur ou les annotateurs qui ont écrit ses observations, dans
+    l'ordre où ils sont arrivés (« Alice ; Bruno »). Vide si personne ne
+    s'est identifié : aucun nom n'est inventé.
+    """
+    from .models import SpatialAnnotation
+
+    row = (session_or_id if isinstance(session_or_id, CaptureSession)
+           else db.get(CaptureSession, str(session_or_id)))
+    if row is None:
+        return ""
+    if (row.operator or "").strip():
+        return row.operator.strip()
+    query = session_annotations_query(db, row)
+    if query is None:
+        return ""
+    authors = db.scalars(
+        query.with_only_columns(SpatialAnnotation.author)
+        .where(SpatialAnnotation.author.isnot(None))
+        .order_by(SpatialAnnotation.created_at, SpatialAnnotation.id)
+    ).all()
+    names: List[str] = []
+    for name in authors:
+        name = str(name or "").strip()
+        if name and name not in names:
+            names.append(name)
+    return " ; ".join(names)
 
 
 def pair_for_media(
@@ -299,6 +576,7 @@ def attach_media_pair(
     calibration_id: Optional[str] = None,
     activate: bool = True,
     refreeze_offset: bool = False,
+    sync_delta: Optional[int] = None,
 ) -> Optional[CaptureSession]:
     """Ajoute une prise à la session et **fige** sa synchro.
 
@@ -351,6 +629,7 @@ def attach_media_pair(
     # donné explicitement (`refreeze_offset`) remplace l'offset figé.
     if frame_offset is not None and (refreeze_offset or existing.frame_offset is None):
         existing.frame_offset = int(frame_offset)
+        existing.sync_delta = None if sync_delta is None else int(sync_delta)
     calibration_written = calibration_id is not None and existing.calibration_id is None
     if calibration_profile is not None and existing.calibration_profile is None:
         existing.calibration_profile = calibration_profile
@@ -361,7 +640,7 @@ def attach_media_pair(
     existing.updated_at = datetime.utcnow()
 
     # Pointeur compatible vers la prise courante.
-    _point_legacy_to(row, existing)
+    _point_legacy_to(row, existing, adopt_calibration=True)
     if calibration_written:
         for media_id in (left_media_id, right_media_id):
             media = db.get(MediaAsset, media_id) if media_id else None
@@ -374,15 +653,203 @@ def attach_media_pair(
     return row
 
 
-def _point_legacy_to(row: CaptureSession, pair: Optional[SessionMediaPair]) -> None:
-    """Recopie une prise dans les anciennes colonnes de `sessions`."""
+def _point_legacy_to(
+    row: CaptureSession, pair: Optional[SessionMediaPair], *, adopt_calibration: bool = False,
+) -> None:
+    """Recopie une prise dans les anciennes colonnes de `sessions`.
+
+    Les colonnes de calibration de `sessions` sont la **calibration 1** de la
+    session (D17) : elle ne change que par un geste explicite
+    (`set_session_calibration`). Retirer, remplacer ou déplacer une prise n'y
+    touche jamais ; seule l'attache d'une prise (`adopt_calibration`) remplit
+    une session qui n'avait encore aucune calibration, sans jamais l'écraser.
+    """
     row.left_media_id = pair.left_media_id if pair else None
     row.right_media_id = pair.right_media_id if pair else None
     row.frame_offset = pair.frame_offset if pair else None
-    row.calibration_profile = pair.calibration_profile if pair else None
-    row.calibration_sha256 = pair.calibration_sha256 if pair else None
-    row.calibration_id = pair.calibration_id if pair else None
+    if adopt_calibration and pair is not None and not row.calibration_id:
+        if pair.calibration_id:
+            row.calibration_profile = pair.calibration_profile
+            row.calibration_sha256 = pair.calibration_sha256
+            row.calibration_id = pair.calibration_id
+        elif pair.calibration_sha256:
+            row.calibration_profile = pair.calibration_profile
+            row.calibration_sha256 = pair.calibration_sha256
     row.updated_at = datetime.utcnow()
+
+
+def rename_session(db: Session, session_id: str, name: Any) -> Optional[CaptureSession]:
+    """Renomme la session et recopie le nom sur ses médias (exports)."""
+    label = _require(name, "Le nom de la session")
+    row = db.get(CaptureSession, session_id)
+    if row is None:
+        return None
+    row.name = label
+    row.updated_at = datetime.utcnow()
+    for media_id in session_media_ids(db, row):
+        media = db.get(MediaAsset, media_id)
+        if media is not None:
+            media.session_title = label
+    db.flush()
+    return row
+
+
+def set_pair_frame_offset(
+    db: Session, pair_id: str, frame_offset: Optional[int], sync_delta: Optional[int] = None,
+) -> Optional[CaptureSession]:
+    """Pose l'offset figé d'UNE prise (synchro validée sur son établi) et son
+    décalage de synchro (droite moins gauche, None si inconnu)."""
+    pair = db.get(SessionMediaPair, pair_id)
+    if pair is None:
+        return None
+    pair.frame_offset = None if frame_offset is None else int(frame_offset)
+    pair.sync_delta = None if sync_delta is None else int(sync_delta)
+    pair.updated_at = datetime.utcnow()
+    row = db.get(CaptureSession, pair.session_id)
+    if row is not None and (
+        row.left_media_id == pair.left_media_id
+        and row.right_media_id == pair.right_media_id
+    ):
+        row.frame_offset = pair.frame_offset
+        row.updated_at = datetime.utcnow()
+    db.flush()
+    return row
+
+
+def set_session_calibration(
+    db: Session,
+    session_id: str,
+    *,
+    calibration_id: Optional[str],
+    calibration_profile: Optional[str],
+    calibration_sha256: Optional[str],
+) -> Optional[CaptureSession]:
+    """Rattache une calibration à la session et à ses prises non mesurées.
+
+    Une prise qui porte des observations ou des pistes garde sa calibration :
+    ses boîtes et ses mesures ont été faites avec (l'application en garde
+    l'archive, `camera_parameters/sessions/<id>/calibrations/<sha12>/`). Les
+    autres passent à la nouvelle calibration de la session.
+    """
+    row = db.get(CaptureSession, session_id)
+    if row is None:
+        return None
+    # D17 : une prise qui suit une autre calibration de la session (la 2, la
+    # 3...) ne suit pas la calibration 1 quand elle change.
+    others = {
+        cid for cid in db.scalars(
+            select(SessionCalibration.calibration_id).where(
+                SessionCalibration.session_id == session_id)
+        ) if cid
+    }
+    row.calibration_id = calibration_id
+    row.calibration_profile = calibration_profile
+    row.calibration_sha256 = calibration_sha256
+    for pair in media_pairs(db, session_id):
+        if pair.calibration_id == calibration_id and calibration_id:
+            continue
+        if pair.calibration_id and pair.calibration_id in others:
+            continue
+        if pair.calibration_id and pair_has_lengths(db, pair):
+            continue
+        pair.calibration_id = calibration_id
+        pair.calibration_profile = calibration_profile
+        pair.calibration_sha256 = calibration_sha256
+        pair.updated_at = datetime.utcnow()
+        for media_id in (pair.left_media_id, pair.right_media_id):
+            media = db.get(MediaAsset, media_id) if media_id else None
+            if media is not None:
+                media.calibration_id = calibration_id
+    row.updated_at = datetime.utcnow()
+    db.flush()
+    return row
+
+
+class TakeHasMeasurementsError(ValueError):
+    """Une prise mesurée ne se détache pas : ses mesures en dépendent."""
+
+
+def detach_media_pair(db: Session, pair_id: str) -> Optional[CaptureSession]:
+    """Retire une prise **sans annotation** de sa session.
+
+    Seule la ligne de prise disparaît : les médias restent en base, libres
+    d'être rattachés ailleurs. Refus (`TakeHasMeasurementsError`) dès qu'une
+    observation, une piste ou un événement porte sur l'une de ses vidéos.
+    """
+    pair = db.get(SessionMediaPair, pair_id)
+    if pair is None:
+        return None
+    counts = pair_counts(db, pair)
+    if counts["observation_count"] or counts["track_count"]:
+        detail = _carried_text(counts)
+        raise TakeHasMeasurementsError(
+            f"Cette prise porte {detail} : elle ne peut pas être retirée. "
+            "Déplacez-la vers une autre session si elle n'est pas à sa place."
+        )
+    row = db.get(CaptureSession, pair.session_id)
+    db.delete(pair)
+    db.flush()
+    if row is not None:
+        remaining = media_pairs(db, row.id)
+        _point_legacy_to(row, remaining[-1] if remaining else None)
+        db.flush()
+    return row
+
+
+def _carried_text(counts: Dict[str, int]) -> str:
+    """Ce qu'une prise porte, en un mot de l'écran : des poissons (mesurés ou
+    non, jamais comptés deux fois), sinon des pistes."""
+    n = max(counts["observation_count"], counts["measurement_count"])
+    return f"{n} poisson{'s' if n > 1 else ''}" if n else "des pistes"
+
+
+def pair_counts(db: Session, pair: SessionMediaPair) -> Dict[str, int]:
+    """Observations, mesures et pistes d'une seule prise."""
+    media_ids = [m for m in (pair.left_media_id, pair.right_media_id) if m]
+    if not media_ids:
+        return {"observation_count": 0, "measurement_count": 0, "track_count": 0}
+    observations = db.scalar(
+        select(func.count(SpatialAnnotation.id))
+        .where(SpatialAnnotation.media_id.in_(media_ids))
+    ) or 0
+    measurements = db.scalar(
+        select(func.count(SpatialAnnotation.id))
+        .where(
+            SpatialAnnotation.media_id.in_(media_ids),
+            SpatialAnnotation.measurement_mm.isnot(None),
+        )
+    ) or 0
+    tracks = db.scalar(
+        select(func.count(Track.id)).where(Track.media_id.in_(media_ids))
+    ) or 0
+    return {
+        "observation_count": int(observations),
+        "measurement_count": int(measurements),
+        "track_count": int(tracks),
+    }
+
+
+def pair_has_lengths(db: Session, pair: SessionMediaPair) -> bool:
+    """La prise porte-t-elle au moins une longueur ? Seule une longueur dépend
+    de la calibration (D17) : une prise qui n'a que des cadres ou des pistes
+    peut encore en changer."""
+    return bool(pair_counts(db, pair)["measurement_count"])
+
+
+def pair_is_measured(db: Session, pair: SessionMediaPair) -> bool:
+    """La prise porte-t-elle des observations, des mesures ou des pistes ?"""
+    counts = pair_counts(db, pair)
+    return bool(counts["observation_count"] or counts["track_count"])
+
+
+def measured_pair_message(db: Session, pair: SessionMediaPair) -> str:
+    counts = pair_counts(db, pair)
+    detail = _carried_text(counts)
+    return (
+        f"Cette prise porte {detail} : ses vidéos ne peuvent pas être remplacées. "
+        "Pour mesurer d'autres vidéos du site, importez-les avec « Importer », en tête "
+        "de la session."
+    )
 
 
 def replace_pair_media(
@@ -392,16 +859,29 @@ def replace_pair_media(
     left_media_id: Optional[str] = None,
     right_media_id: Optional[str] = None,
     frame_offset: Optional[int] = None,
+    sync_delta: Optional[int] = None,
 ) -> CaptureSession:
     """Change une vidéo d'une prise et pose son offset (None si inconnu).
 
     L'ancien offset décrivait l'ancienne paire : il n'est jamais gardé.
+    Une prise mesurée ne change jamais de vidéo (`TakeHasMeasurementsError`) :
+    ses mesures sortiraient de la session.
     """
+    changes_media = bool(
+        (left_media_id and left_media_id != pair.left_media_id)
+        or (right_media_id and right_media_id != pair.right_media_id)
+    )
+    if changes_media and pair_is_measured(db, pair):
+        raise TakeHasMeasurementsError(measured_pair_message(db, pair))
     if left_media_id:
         pair.left_media_id = left_media_id
     if right_media_id:
         pair.right_media_id = right_media_id
+    if changes_media:
+        # Autre vidéo, autre heure de début : elle sera relue.
+        pair.started_at = None
     pair.frame_offset = None if frame_offset is None else int(frame_offset)
+    pair.sync_delta = None if sync_delta is None else int(sync_delta)
     pair.updated_at = datetime.utcnow()
     row = db.get(CaptureSession, pair.session_id)
     _point_legacy_to(row, pair)
@@ -494,43 +974,71 @@ def frame_offset_for_media(db: Session, media_id: Optional[str]) -> Optional[int
 
 def _media_summary(db: Session, media_id: Optional[str]) -> Dict[str, Any]:
     """Chemin et disponibilité d'un média : « la vidéo est-elle accessible ? »."""
+    from .projects import FILE_MISSING, FILE_SAME, FILE_UNVERIFIED, media_file_state, resolve_media_path
+
     empty = {
         "media_id": "",
         "name": "",
         "path": "",
         "sha256": "",
         "available": False,
+        "state": FILE_MISSING,
     }
     if not media_id:
         return empty
     media = db.get(MediaAsset, media_id)
     if media is None:
         return empty
-    from .projects import resolve_media_path
 
     try:
         path = resolve_media_path(media)
     except OSError:
         path = Path(media.rel_path)
+    # D15 : « disponible » veut dire « présent, et c'est bien cette vidéo »
+    # (simple `stat`, aucune lecture). `state` dit pourquoi sinon :
+    # introuvable, changée (autre taille), ou OneDrive pas encore sur ce PC.
+    state = media_file_state(media, path)
     return {
         "media_id": media.id,
         "name": Path(media.rel_path).name,
         "path": str(path),
         "sha256": media.sha256 or "",
-        "available": path.is_file(),
+        "available": state in (FILE_SAME, FILE_UNVERIFIED),
+        "state": state,
     }
 
 
 def session_as_dict(db: Session, row: CaptureSession, *, with_stats: bool = True) -> Dict[str, Any]:
     """Ligne de la page Sessions : identité, fichiers, effectifs annotés."""
+    from .calibrations import calibration_label, session_calibration_slots, slot_number_for
+
     pair_rows = media_pairs(db, row.id)
+    slots = session_calibration_slots(db, row.id)
     pairs: List[Dict[str, Any]] = []
     for pair in pair_rows:
         pair_left = _media_summary(db, pair.left_media_id)
         pair_right = _media_summary(db, pair.right_media_id)
+        counts = pair_counts(db, pair) if with_stats else {
+            "observation_count": 0, "measurement_count": 0, "track_count": 0,
+        }
+        calib_row = db.get(Calibration, pair.calibration_id) if pair.calibration_id else None
+        number = slot_number_for(slots, pair.calibration_id, pair.calibration_sha256)
         pairs.append({
+            **counts,
             "pair_id": pair.id,
             "position": int(pair.position),
+            # Numéro de la prise : sa position figée, jamais son rang (un
+            # déplacement ou un retrait laisse un trou visible, F12).
+            "number": take_number(pair.position),
+            "label": pair_label(pair),
+            # Nom donné à la prise ("" : son numéro) et heure de début de sa vidéo.
+            "name": pair.name or "",
+            "start_text": take_start_text(pair.started_at),
+            # D17 : la calibration que suit la prise, et son format connu.
+            "calibration_number": number,
+            "calibration_label": calibration_label(number),
+            "calibration_width": calib_row.image_width if calib_row is not None else None,
+            "calibration_height": calib_row.image_height if calib_row is not None else None,
             "left_media_id": pair.left_media_id or "",
             "right_media_id": pair.right_media_id or "",
             "left": pair_left,
@@ -539,16 +1047,22 @@ def session_as_dict(db: Session, row: CaptureSession, *, with_stats: bool = True
             "right_path": pair_right["path"],
             "left_available": pair_left["available"],
             "right_available": pair_right["available"],
+            "left_state": pair_left["state"],
+            "right_state": pair_right["state"],
             "frame_offset": pair.frame_offset,
+            "sync_delta": getattr(pair, "sync_delta", None),
             "calibration_profile": pair.calibration_profile or "",
             "calibration_sha256": pair.calibration_sha256 or "",
             "calibration_id": pair.calibration_id or "",
         })
     current = pairs[-1] if pairs else None
+    folder_row = db.get(SessionMediaFolder, row.id)
     left = current["left"] if current else _media_summary(db, row.left_media_id)
     right = current["right"] if current else _media_summary(db, row.right_media_id)
     out: Dict[str, Any] = {
         "session_id": row.id,
+        # Créée d'office pour des mesures hors session (voir DRAFT_ID_PREFIX).
+        "is_draft": is_draft_id(row.id),
         "name": row.name,
         "site": row.site,
         "session_date": date_iso(row.session_date),
@@ -569,17 +1083,39 @@ def session_as_dict(db: Session, row: CaptureSession, *, with_stats: bool = True
         "pair_count": len(pairs) if pairs else int(bool(row.left_media_id or row.right_media_id)),
         "media_count": len(session_media_ids(db, row)),
         "pairs": pairs,
+        # Dossier des vidéos de la sortie (lot C) : sert à les relier d'un geste
+        # quand le disque change de lettre (voir `relink.py`).
+        "media_folder": folder_row.folder if folder_row is not None else "",
         "calibration_profile": row.calibration_profile or "",
         "calibration_sha256": row.calibration_sha256 or "",
         "calibration_id": row.calibration_id or "",
+        # D17 : toutes les calibrations de la session, la 1 d'abord.
+        "calibrations": slots,
         "frame_offset": row.frame_offset,
         "observation_count": 0,
         "measurement_count": 0,
         "event_count": 0,
+        # Dernière modification de la sortie : sa fiche, ses prises et (avec
+        # les effectifs) ses annotations. Sert au tri de la liste.
+        "updated_at": _latest_iso(
+            [row.updated_at, row.created_at] + [pair.updated_at for pair in pair_rows]
+        ),
     }
     if with_stats:
-        out.update(session_counts(db, row))
+        counts = session_counts(db, row)
+        last_activity = counts.pop("last_activity", "")
+        out.update(counts)
+        out["updated_at"] = max(out["updated_at"], last_activity)
     return out
+
+
+def _latest_iso(stamps: List[Any]) -> str:
+    """La plus récente de ces dates, en texte ISO ("" s'il n'y en a aucune)."""
+    known = [
+        stamp.isoformat() if isinstance(stamp, datetime) else str(stamp).replace(" ", "T")
+        for stamp in stamps if stamp
+    ]
+    return max(known) if known else ""
 
 
 def session_counts(db: Session, row: CaptureSession) -> Dict[str, Any]:
@@ -588,8 +1124,8 @@ def session_counts(db: Session, row: CaptureSession) -> Dict[str, Any]:
     if not media_ids:
         return {
             "observation_count": 0, "measurement_count": 0,
-            "event_count": 0, "track_count": 0, "max_n": 0,
-            "species_summary": [],
+            "event_count": 0, "track_count": 0, "max_n": 0, "max_n_known": False,
+            "species_summary": [], "last_activity": "",
         }
 
     observations = db.scalar(
@@ -603,14 +1139,11 @@ def session_counts(db: Session, row: CaptureSession) -> Dict[str, Any]:
             SpatialAnnotation.measurement_mm.isnot(None),
         )
     ) or 0
-    events = db.scalar(
-        select(func.count(TemporalEvent.id))
-        .join(Track, TemporalEvent.track_id == Track.id)
-        .where(Track.media_id.in_(media_ids))
-    ) or 0
-    point_events = db.scalar(select(func.count()).select_from(SpatialBehaviorFlag)
-        .join(SpatialAnnotation, SpatialBehaviorFlag.spatial_annotation_id == SpatialAnnotation.id)
-        .where(SpatialAnnotation.media_id.in_(media_ids))) or 0
+    # Événements et espèces : la source unique du bilan (`session_summary`),
+    # pour que la liste, le bilan et la fiche disent le même nombre.
+    from .session_summary import count_events, species_counts
+
+    events = count_events(db, media_ids)
     tracks = db.scalar(
         select(func.count(Track.id)).where(Track.media_id.in_(media_ids))
     ) or 0
@@ -619,31 +1152,22 @@ def session_counts(db: Session, row: CaptureSession) -> Dict[str, Any]:
     max_n = db.scalar(select(func.max(func.coalesce(
         FrameAbundance.manual_count, FrameAbundance.ai_count,
     ))).where(FrameAbundance.media_id.in_(media_ids), FrameAbundance.validated.is_(True)))
-    species_rows = db.execute(
-        select(
-            TaxonNode.id,
-            TaxonNode.scientific_name,
-            func.count(SpatialAnnotation.id),
-        )
-        .join(SpatialAnnotation, SpatialAnnotation.taxon_node_id == TaxonNode.id)
-        .where(
-            SpatialAnnotation.media_id.in_(media_ids),
-            TaxonNode.rank == "species",
-            authoritative_identification_clause(SpatialAnnotation),
-        )
-        .group_by(TaxonNode.id, TaxonNode.scientific_name)
-        .order_by(func.count(SpatialAnnotation.id).desc(), TaxonNode.scientific_name)
-    ).all()
+    newest = db.execute(
+        select(func.max(SpatialAnnotation.created_at), func.max(SpatialAnnotation.updated_at))
+        .where(SpatialAnnotation.media_id.in_(media_ids))
+    ).one()
     return {
+        # Dernière annotation posée ou corrigée sur les vidéos de la session.
+        "last_activity": _latest_iso(list(newest)),
         "observation_count": int(observations),
         "measurement_count": int(measurements),
-        "event_count": int(events + point_events),
+        "event_count": int(events.total),
         "track_count": int(tracks),
         "max_n": int(max_n) if max_n is not None else 0,
-        "species_summary": [
-            {"taxon_id": taxon_id, "name": name, "count": int(count)}
-            for taxon_id, name, count in species_rows
-        ],
+        # Aucune image validée : rien n'a été compté (l'écran dit « - »,
+        # pas 0, qui serait un comptage).
+        "max_n_known": max_n is not None,
+        "species_summary": species_counts(db, media_ids),
     }
 
 
@@ -681,6 +1205,12 @@ def delete_session(db: Session, session_id: str) -> bool:
             "Session avec vidéos attachées : marquez-la terminée plutôt que "
             "de la supprimer"
         )
+    folder_row = db.get(SessionMediaFolder, row.id)
+    if folder_row is not None:
+        # Écrit avant la session : sinon la suppression en cascade de la base
+        # passe la première et celle-ci ne trouve plus sa ligne.
+        db.delete(folder_row)
+        db.flush()
     db.delete(row)
     db.flush()
     return True

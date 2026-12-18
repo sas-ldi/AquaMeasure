@@ -10,3 +10,10 @@ pyserial>=3.5
 ultralytics>=8.3.0
 torch>=2.0
 onnxruntime>=1.17
+# Suivi d'un poisson (ByteTrack d'Ultralytics) : importe au premier suivi, sinon
+# « No module named 'lap' » et une tentative d'installation par le reseau.
+lap>=0.5.12
+
+# Proposition d'espece Fishial : le moteur livre avec le modele (inference.py)
+# importe albumentations, en plus de torch.
+albumentations==2.0.8

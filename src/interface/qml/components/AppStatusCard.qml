@@ -25,19 +25,9 @@ Rectangle {
     implicitWidth: 220
     implicitHeight: 116
 
-    Rectangle {
-        anchors.left: parent.left
-        anchors.top: parent.top
-        anchors.bottom: parent.bottom
-        width: 4
-        radius: Theme.radiusSm
-        color: card.statusColor
-    }
-
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: Theme.spaceLg
-        anchors.leftMargin: Theme.spaceLg + 10
         spacing: Theme.spaceMd
 
         RowLayout {

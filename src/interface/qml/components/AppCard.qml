@@ -11,6 +11,9 @@ Rectangle {
     property bool wide: false
     // Explication (i) affichée à côté du titre de la carte.
     property string info: ""
+    // Hauteur que demande le contenu, marges comprises (carte `wide` qui
+    // ne veut pas s'étirer sur toute la hauteur offerte).
+    readonly property real contentHeight: contentColumn.implicitHeight + Theme.spaceLg * 2
 
     clip: true
     color: Theme.elevated
@@ -22,7 +25,9 @@ Rectangle {
     implicitHeight: card.wide ? -1 : contentColumn.implicitHeight + Theme.spaceLg * 2
     Layout.fillWidth: card.wide
     Layout.fillHeight: card.wide
-    Layout.maximumWidth: card.wide ? -1 : Theme.contentMaxWidth
+    // À l'échelle de l'écran, comme la page qui l'héberge (`Theme.fitWidth`) :
+    // sans elle, les blocs restaient plus étroits que les tuiles à 1920 px.
+    Layout.maximumWidth: card.wide ? -1 : Theme.sz(Theme.contentMaxWidth)
 
     ColumnLayout {
         id: contentColumn

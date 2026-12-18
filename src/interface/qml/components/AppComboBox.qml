@@ -106,7 +106,7 @@ ComboBox {
         // Assez large pour le plus long libelle, sans jamais deborder de la
         // fenetre. Le menu s'affiche dans l'overlay : il peut donc etre plus
         // large que le champ et sortir du volet.
-        readonly property real _chrome: Theme.spaceMd * 2 + Theme.spaceSm * 2 + 16
+        readonly property real _chrome: Theme.spaceMd * 2 + Theme.spaceSm * 2 + 16 + Theme.s5
         readonly property real _maxWidth: {
             const win = control.Window.window
             return win ? Math.max(240, win.width - 32) : 640
@@ -170,11 +170,24 @@ ComboBox {
                 }
                 contentItem: Text {
                     leftPadding: Theme.spaceSm
+                    rightPadding: Theme.s5
                     text: parent.text
                     font: parent.font
                     color: parent.highlighted ? Theme.accentText : Theme.text
                     elide: Text.ElideRight
                     verticalAlignment: Text.AlignVCenter
+                    // La valeur choisie porte une coche (lot R).
+                    SessionBar.Glyph {
+                        objectName: "comboItemCheck"
+                        visible: control.currentIndex === index
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Theme.s4
+                        height: Theme.s4
+                        name: "check"
+                        weight: 2.4
+                        tint: Theme.accentText
+                    }
                 }
             }
         }

@@ -123,7 +123,7 @@ def create_annotator(
     """Crée une identité. Le nom affiché est obligatoire.
 
     Un nom déjà présent renvoie la ligne existante (complétée de son ORCID s'il
-    manquait) : deux « Pierrick » distincts en base seraient pires qu'un seul.
+    manquait) : deux « Camille » distincts en base seraient pires qu'un seul.
     """
     name = _clean_display_name(display_name)
     if not name:

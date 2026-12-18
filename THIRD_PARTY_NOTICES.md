@@ -1,6 +1,6 @@
 # Composants tiers
 
-La [licence AquaMeasure](LICENSE) concerne le code propre au projet. Elle ne change pas les droits accordés par les projets ci-dessous. Leurs bibliothèques et poids sont installés séparément ; ce dépôt ne les redistribue pas, à l’exception de la liste de noms Fishial mentionnée plus bas.
+La [licence AquaMeasure](LICENSE) concerne le code propre au projet. Elle ne change pas les droits accordés par les projets ci-dessous. Leurs bibliothèques et poids sont installés séparément ; ce dépôt ne les redistribue pas, à l’exception des polices IBM Plex et de la liste de noms Fishial mentionnées plus bas.
 
 ## Interfaces et calculs
 
@@ -25,6 +25,10 @@ La [licence AquaMeasure](LICENSE) concerne le code propre au projet. Elle ne cha
 | SAM 3 | [Licence et accès Meta](https://huggingface.co/facebook/sam3). L’accès aux poids reste personnel. |
 
 **Point de compatibilité :** l’AGPL autorise l’usage commercial et interdit de restreindre les droits qu’elle accorde. La clause non commerciale d’AquaMeasure ne peut pas s’appliquer à une œuvre couverte par cette licence. Avant de redistribuer une application combinant AquaMeasure et Ultralytics, il faut résoudre cette compatibilité : accord de licence distinct, adaptation des composants ou licence compatible pour l’œuvre combinée. Publier uniquement les sources ne supprime pas cette question. Voir les sections 5 et 10 du [texte AGPL](https://github.com/ultralytics/ultralytics/blob/main/LICENSE).
+
+## Polices fournies
+
+Les polices IBM Plex Sans et IBM Plex Mono de `src/interface/resources/fonts` sont distribuées sous la licence SIL Open Font License 1.1, Copyright © 2017 IBM Corp. Le texte de la licence les accompagne dans [LICENCE-IBM-Plex-OFL.txt](src/interface/resources/fonts/LICENCE-IBM-Plex-OFL.txt).
 
 ## Fichier Fishial fourni
 

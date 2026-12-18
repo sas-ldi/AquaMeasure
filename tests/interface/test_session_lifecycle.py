@@ -236,7 +236,12 @@ class SessionLifecycleTest(unittest.TestCase):
             self.ctrl.sessions().attachCurrentPair()
         self.assertEqual(fa.get_session(sid)["pair_count"], 0)
 
-    def test_changer_une_seule_video_remplace_celle_de_la_prise(self):
+    def test_changer_une_seule_video_dans_mesure_ne_remplace_plus_la_prise(self):
+        # Lot F (27/11/2026) : Mesure ne remplace plus la vidéo d'une prise en
+        # silence. Avant, charger L1 avec R2 faisait de R2 la vidéo droite de
+        # la prise et effaçait sa synchro. Synchronisation non plus (règle du
+        # 27/11 qui remplace D1) : avec une session, ses sélecteurs mènent à
+        # la fenêtre d'ajout de la session, qui seule crée des prises.
         import fish_annotate as fa
 
         sid = self._create("Récif A")
@@ -245,9 +250,27 @@ class SessionLifecycleTest(unittest.TestCase):
         self._load(self.videos["L1"], self.videos["R2"])
         stored = fa.get_session(sid)
         self.assertEqual(stored["pair_count"], 1)
-        self.assertEqual(stored["pairs"][0]["right_media_id"], fa.resolve_media_id(self.videos["R2"]))
-        # L'ancien offset décrivait l'ancienne paire.
-        self.assertIsNone(stored["pairs"][0]["frame_offset"])
+        self.assertEqual(stored["pairs"][0]["right_media_id"], fa.resolve_media_id(self.videos["R1"]))
+        self.assertEqual(stored["pairs"][0]["frame_offset"], 5)
+        self.assertIn("rien n'a été changé", self.ctrl.sessions().statusText)
+        # Mesure ne reste pas sur la paire mélangée.
+        self.assertNotEqual(
+            Path(self.ctrl.measure().rightVideo or "x").name, Path(self.videos["R2"]).name
+        )
+        # Le sélecteur de Synchronisation ne remplace rien : il demande la
+        # fenêtre d'ajout de la session, et la prise garde ses vidéos.
+        asked = []
+        self.ctrl.sessions().videoPickerRequested.connect(
+            lambda mode, left, right: asked.append(mode)
+        )
+        self.ctrl.sessions().requestVideoPicker()
+        for _ in range(3):
+            self.app.processEvents()
+        self.assertEqual(len(asked), 1)
+        self.assertIn(asked[0], ("takes", "mire"))
+        after = fa.get_session(sid)
+        self.assertEqual(after["pairs"][0]["right_media_id"], fa.resolve_media_id(self.videos["R1"]))
+        self.assertEqual(after["pairs"][0]["frame_offset"], 5)
 
     def test_videos_de_deux_prises_differentes_ne_bougent_pas(self):
         import fish_annotate as fa
@@ -264,7 +287,10 @@ class SessionLifecycleTest(unittest.TestCase):
         self.assertEqual(fa.get_session(second)["pairs"][0]["left_media_id"],
                          fa.resolve_media_id(self.videos["L2"]))
 
-    def test_choisir_une_session_y_range_la_paire_libre_chargee(self):
+    def test_choisir_une_session_ne_range_plus_la_paire_libre_chargee(self):
+        # D2 / F5 (retours terrain d'octobre) : choisir une session lui donne
+        # son établi ; une paire restée chargée n'y est plus rattachée sans
+        # geste de l'utilisateur, et Mesure ne la montre plus.
         import fish_annotate as fa
 
         sid = self._create("Récif A")
@@ -274,7 +300,8 @@ class SessionLifecycleTest(unittest.TestCase):
             self._select(sid)
             for _ in range(3):
                 self.app.processEvents()
-        self.assertEqual(fa.get_session(sid)["pair_count"], 1)
+        self.assertEqual(fa.get_session(sid)["pair_count"], 0)
+        self.assertEqual(self.ctrl.measure().leftVideo, "")
 
     def test_choisir_une_session_ne_revient_pas_a_celle_de_la_paire(self):
         owner = self._create("Récif A")
@@ -288,13 +315,26 @@ class SessionLifecycleTest(unittest.TestCase):
                 self.app.processEvents()
         self.assertEqual(self.ctrl.sessions().selectedId, other)
 
-    def test_paire_complete_rejoint_la_session_active(self):
+    def test_paire_complete_rejoint_la_session_par_la_fenetre_d_ajout(self):
+        # Règle du 27/11/2026 : une paire libre chargée dans Mesure ne devient
+        # plus une prise d'elle-même. La fenêtre d'ajout de la session s'ouvre
+        # avec ces deux vidéos ; c'est sa validation (`addTakes`) qui crée la
+        # prise et pose le lieu et la date sur les médias.
         import fish_annotate as fa
         import fish_db_stats as fdb
 
         sid = self._create("Récif A")
         self._select(sid)
+        asked = []
+        sessions = self.ctrl.sessions()
+        sessions.videoPickerRequested.connect(lambda mode, left, right: asked.append((mode, left, right)))
         self._load(self.videos["L1"], self.videos["R1"])
+        self.assertEqual(fa.get_session(sid)["pair_count"], 0)
+        self.assertEqual(asked, [("takes", self.videos["L1"], self.videos["R1"])])
+        with patch("src.controllers.session_controller.threading.Thread", _ImmediateThread):
+            sessions.addTakes(sessions.proposeTakePairs([asked[0][1]], [asked[0][2]]))
+            for _ in range(3):
+                self.app.processEvents()
         stored = fa.get_session(sid)
         self.assertEqual(stored["pair_count"], 1)
         self.assertEqual(self.ctrl.data().sessionId, sid)

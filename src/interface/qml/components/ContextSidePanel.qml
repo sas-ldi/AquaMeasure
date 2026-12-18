@@ -13,6 +13,184 @@ Rectangle {
         return i >= 0 ? path.substring(i + 1) : path
     }
 
+    // Les vidéos entrent par un seul geste, « Importer » (30/11/2026) : la
+    // fenêtre Importer de la barre de session. Ce volet ne charge plus rien
+    // lui-même : il dit d'où vient la paire affichée (carte d'origine) et
+    // renvoie à Importer.
+    readonly property bool sessionOpen: typeof Sessions !== "undefined" && Sessions !== null
+                                        && Sessions.hasActiveSession === true
+    readonly property bool sessionsApi: typeof Sessions !== "undefined" && Sessions !== null
+    // Sans session ouverte, aucun import : on mène à « Nouvelle session ».
+    function needSession() {
+        if (!root.sessionsApi || root.sessionOpen || typeof Sessions.requestNewSession !== "function")
+            return false
+        Sessions.requestNewSession()
+        return true
+    }
+    readonly property var origin: root.sessionsApi && Sessions.pairOrigin ? Sessions.pairOrigin : ({})
+    // Dernier dossier d'un chemin, lisible en entier.
+    function lastFolder(path) {
+        let s = String(path || "")
+        while (s.length > 1 && (s.endsWith("/") || s.endsWith("\\")))
+            s = s.substring(0, s.length - 1)
+        const cut = Math.max(s.lastIndexOf("/"), s.lastIndexOf("\\"))
+        return cut >= 0 ? s.substring(cut + 1) : s
+    }
+    // Un nom de fichier peut passer à la ligne après « _ », « - » ou « . ».
+    function breakable(name) {
+        return String(name || "").replace(/([_.\-])/g, "$1\u200B")
+    }
+
+    // D'où vient la paire affichée, en clair : prise ou mire, synchronisée
+    // ou non, les deux fichiers et leur dossier ; en Mesure, « Rouvrir la
+    // prise ». Les vidéos entrent par « Importer », dans la barre de session. `fallbackLeft/Right` : les vidéos de la
+    // page quand aucune session ne dit leur origine.
+    component OriginCard: ColumnLayout {
+        id: oc
+        property string fallbackLeft: ""
+        property string fallbackRight: ""
+        property bool showReopen: false
+        signal reopen()
+        readonly property bool known: String(root.origin.kind || "").length > 0
+        readonly property string leftName: oc.known ? String(root.origin.leftName || "") : root.fileName(oc.fallbackLeft)
+        readonly property string rightName: oc.known ? String(root.origin.rightName || "") : root.fileName(oc.fallbackRight)
+        readonly property bool empty: oc.leftName.length === 0 && oc.rightName.length === 0
+        readonly property bool synced: oc.known && root.origin.synced === true
+        Layout.fillWidth: true
+        spacing: Theme.s2
+
+        Rectangle {
+            objectName: "pairOriginCard"
+            Layout.fillWidth: true
+            implicitHeight: ocCol.implicitHeight + Theme.s3 * 2
+            radius: Theme.radiusSm
+            color: Theme.panel2
+            border.color: Theme.border2
+            border.width: 1
+            ColumnLayout {
+                id: ocCol
+                x: Theme.s3
+                y: Theme.s3
+                width: parent.width - Theme.s3 * 2
+                spacing: Theme.s1
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.s2
+                    Rectangle {
+                        Layout.preferredWidth: 8
+                        Layout.preferredHeight: 8
+                        radius: 4
+                        visible: !oc.empty
+                        color: oc.synced ? Theme.ok : Theme.warn
+                    }
+                    AppLabel {
+                        objectName: "pairOriginLabel"
+                        Layout.fillWidth: true
+                        text: oc.empty ? qsTr("Aucune vidéo chargée")
+                            : (oc.known
+                               ? qsTr("%1 · %2").arg(String(root.origin.label || ""))
+                                   .arg(oc.synced ? qsTr("décalage : %1").arg(String(root.origin.offsetText || ""))
+                                                  : qsTr("à synchroniser"))
+                               : qsTr("Vidéos chargées"))
+                        font.pixelSize: Theme.fzSm
+                        font.weight: Font.DemiBold
+                        color: oc.empty ? Theme.textMuted : Theme.text
+                        wrapMode: Text.WordWrap
+                    }
+                }
+                // Une ligne par caméra, coupée au milieu : le numéro du
+                // fichier reste lisible dans un volet étroit.
+                Repeater {
+                    model: oc.empty ? [] : [
+                        { side: qsTr("G"), name: oc.leftName || qsTr("vidéo gauche manquante") },
+                        { side: qsTr("D"), name: oc.rightName || qsTr("vidéo droite manquante") }
+                    ]
+                    delegate: AppLabel {
+                        required property var modelData
+                        objectName: "pairOriginFiles"
+                        Layout.fillWidth: true
+                        // Le nom entier : il passe à la ligne après un « _ »
+                        // ou un « . » quand le volet est étroit, jamais coupé
+                        // au milieu tant que deux lignes suffisent.
+                        text: qsTr("%1  %2").arg(modelData.side).arg(root.breakable(modelData.name))
+                        font.pixelSize: Theme.fzSm
+                        color: Theme.text
+                        wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                        maximumLineCount: 2
+                        elide: Text.ElideMiddle
+                    }
+                }
+                // Le dernier dossier en clair, le chemin complet au survol.
+                AppLabel {
+                    objectName: "pairOriginFolder"
+                    visible: oc.known && String(root.origin.folder || "").length > 0
+                    Layout.fillWidth: true
+                    text: qsTr("Dossier %1").arg(root.breakable(root.lastFolder(root.origin.folder)))
+                    font.pixelSize: Theme.fzXs
+                    color: Theme.textMuted
+                    wrapMode: Text.WrapAtWordBoundaryOrAnywhere
+                    maximumLineCount: 2
+                    elide: Text.ElideRight
+                    ToolTip.visible: folderHover.hovered
+                    ToolTip.delay: 300
+                    ToolTip.text: String(root.origin.folder || "")
+                    HoverHandler { id: folderHover }
+                }
+                AppLabel {
+                    objectName: "pairOriginAlso"
+                    visible: oc.known && String(root.origin.alsoTake || "").length > 0
+                    Layout.fillWidth: true
+                    text: root.origin.kind === "mire"
+                        ? qsTr("Aussi mesurée : %1, même synchro").arg(String(root.origin.alsoTake || "").toLowerCase())
+                        : qsTr("Vidéos de la mire de la session, même synchro")
+                    font.pixelSize: Theme.fzXs
+                    color: Theme.accentText
+                    wrapMode: Text.WordWrap
+                }
+            }
+        }
+        // Les deux gestes passent à la ligne plutôt que de pousser le volet.
+        Flow {
+            Layout.fillWidth: true
+            // Ne réclame aucune largeur : le volet garde la sienne.
+            Layout.preferredWidth: 1
+            spacing: Theme.s2
+            // Plus de bouton d'import ici : « Importer » est dans la barre de
+            // session, seul (30/11/2026). La carte dit d'où vient la paire.
+            GhostButton {
+                objectName: "sideReopenButton"
+                visible: oc.showReopen
+                small: true
+                text: qsTr("Rouvrir la prise")
+                requires: !oc.empty
+                disabledReason: qsTr("Aucune prise ouverte : choisissez-en une dans la barre de session.")
+                tooltipText: qsTr("Relit la prise active, sans rien changer à la session.")
+                onClicked: oc.reopen()
+            }
+        }
+    }
+
+    // « Rouvrir la prise » dans Mesure : la prise active, sans rien
+    // rattacher à la session (un contrôleur plus ancien relit l'établi).
+    function reloadMeasurePair() {
+        if (typeof Measure.reloadActivePair === "function")
+            Measure.reloadActivePair()
+        else
+            Measure.refresh("", "")
+    }
+
+    // Resynchroniser une prise déjà mesurée : on le dit avant (cas terrain 16).
+    function guardResync(action) {
+        const preview = typeof Sessions !== "undefined" && Sessions !== null
+            && typeof Sessions.resyncPreview === "function" ? Sessions.resyncPreview() : null
+        if (preview && preview.needed === true)
+            resyncConfirm.ask(preview, action)
+        else
+            action()
+    }
+
+    ConfirmDialog { id: resyncConfirm; objectName: "resyncConfirmDialog" }
+
     implicitWidth: Theme.sidePanelWidth
     color: Theme.panel
 
@@ -40,64 +218,44 @@ Rectangle {
                 spacing: Theme.s4
 
                 SidePanelSection {
+                    objectName: "syncVideosSection"
                     title: qsTr("Vidéos")
                     iconName: "video"
                     info: qsTr("Les deux vidéos filmées en même temps par la caméra gauche et la caméra droite. Elles ne démarrent presque jamais à la même seconde : c'est ce décalage que la synchronisation va mesurer.")
                     Layout.fillWidth: true
+                    // La page dit « Sélectionnez les deux vidéos via le panneau
+                    // de gauche » : la section qui le permet est alors ouverte.
+                    expanded: !Sync.bothVideosSelected
 
-                    SidePanelField {
-                        label: qsTr("Caméra gauche")
-                        value: root.fileName(Sync.leftVideo)
-                        onActivated: Sync.pickLeftVideo()
-                        menuItems: [
-                            { id: "reload", text: qsTr("Recharger dernière paire") },
-                            { id: "pickPc", text: qsTr("Choisir sur le PC…") }
-                        ]
-                        onMenuTriggered: (id) => {
-                            if (id === "reload") Sync.reloadSavedVideos()
-                            else if (id === "pickPc") Sync.pickLeftVideo()
-                        }
-                    }
-
-                    SidePanelField {
-                        label: qsTr("Caméra droite")
-                        value: root.fileName(Sync.rightVideo)
-                        onActivated: Sync.pickRightVideo()
-                        menuItems: [
-                            { id: "reload", text: qsTr("Recharger dernière paire") },
-                            { id: "pickPc", text: qsTr("Choisir sur le PC…") }
-                        ]
-                        onMenuTriggered: (id) => {
-                            if (id === "reload") Sync.reloadSavedVideos()
-                            else if (id === "pickPc") Sync.pickRightVideo()
-                        }
+                    OriginCard {
+                        fallbackLeft: Sync.leftVideo
+                        fallbackRight: Sync.rightVideo
                     }
                 }
 
                 SidePanelSection {
-                    title: qsTr("Détection flash (auto)")
+                    objectName: "syncRedetectSection"
+                    title: qsTr("Refaire la détection")
                     iconName: "detect"
+                    // Lot S : avant la détection, le geste est le bouton bleu
+                    // de la page. Cette section ne sert qu'à recommencer.
+                    visible: Sync.step >= 2
                     info: qsTr("Le coup de flash déclenché devant les deux caméras sert de repère commun. L'application suit la luminosité image par image sur chaque vidéo, repère le pic lumineux, et en déduit de combien d'images une caméra est en retard sur l'autre.")
                     Layout.fillWidth: true
 
                     PrimaryButton {
+                        objectName: "syncDetectButton"
                         Layout.fillWidth: true
-                        text: Sync.busy ? qsTr("Détection en cours…") : qsTr("Détecter flash")
+                        text: Sync.busy ? qsTr("Détection en cours…") : qsTr("Détecter à nouveau")
+                        quiet: true
                         requires: Sync.bothVideosSelected && !Sync.busy
                         disabledReason: Sync.busy
                             ? qsTr("Détection déjà en cours - patientez.")
                             : qsTr("Sélectionnez les deux vidéos (caméra gauche et droite) ci-dessus.")
                         tooltipText: qsTr("Cherche le flash sur les deux vidéos et en déduit le décalage.")
-                        onClicked: Sync.runDetectFromUi()
+                        onClicked: root.guardResync(function() { Sync.runDetectFromUi() })
                     }
 
-                    AppLabel {
-                        Layout.fillWidth: true
-                        text: qsTr("Analyse la luminosité autour du marqueur flash sur G et D.")
-                        font.pixelSize: Theme.fzXs
-                        color: Theme.textDim
-                        wrapMode: Text.WordWrap
-                    }
 
                     RowLayout {
                         Layout.fillWidth: true
@@ -114,7 +272,7 @@ Rectangle {
                         }
 
                         GhostButton {
-                            text: qsTr("✕ ROI")
+                            text: qsTr("Effacer les cadres")
                             small: true
                             requires: Sync.roiModeEnabled
                             disabledReason: qsTr("Aucun cadre de détection à effacer : cochez « Cadre de détection » d'abord.")
@@ -126,38 +284,42 @@ Rectangle {
                     AppLabel {
                         Layout.fillWidth: true
                         visible: Sync.roiModeEnabled
-                        text: qsTr("Tracez un rectangle autour du flash sur l'aperçu gauche, puis sur l'aperçu droite, avant « Détecter flash ».")
-                        font.pixelSize: Theme.fzXs
+                        text: qsTr("Tracez un rectangle autour du flash sur l'aperçu gauche, puis sur l'aperçu droite, avant « Détecter à nouveau ».")
+                        font.pixelSize: Theme.fzRead
                         color: Theme.accentText
                         wrapMode: Text.WordWrap
                     }
                 }
 
                 SidePanelSection {
+                    objectName: "syncManualSection"
                     title: qsTr("Synchronisation manuelle")
                     iconName: "sync"
                     info: qsTr("À utiliser quand le flash n'est pas trouvé automatiquement (eau trouble, flash hors champ). Vous placez vous-même les deux vues sur le même instant, puis vous validez : le décalage est déduit des deux images affichées.")
                     Layout.fillWidth: true
                     // Les deux vues ne sont plus sur le décalage enregistré :
                     // la section se déplie et se signale d'elle-même.
-                    attention: Sync.syncDirty
+                    attention: Sync.syncDirty || Sync.flashMissing
 
                     PrimaryButton {
                         Layout.fillWidth: true
-                        text: qsTr("Appliquer sync (frames courantes)")
+                        objectName: "applyManualSyncButton"
+                        text: qsTr("Caler sur les images affichées")
+                        quiet: !Sync.syncDirty
                         requires: Sync.bothVideosSelected
-                        attention: Sync.syncDirty
+                        attention: Sync.syncDirty || Sync.flashMissing
                         disabledReason: qsTr("Sélectionnez les deux vidéos (caméra gauche et droite) ci-dessus.")
                         tooltipText: qsTr("Fixe le décalage à partir des deux images actuellement affichées.")
-                        onClicked: Sync.applyManualFromCurrent()
+                        onClicked: root.guardResync(function() { Sync.applyManualFromCurrent() })
                     }
 
                     AppLabel {
                         Layout.fillWidth: true
                         visible: Sync.syncDirty
-                        text: qsTr("Vues déplacées : Δ %1 frames à l'écran, %2 enregistré. Validez pour retenir le nouveau décalage.")
-                            .arg(Sync.pendingSyncOffset).arg(Sync.syncOffset)
-                        font.pixelSize: Theme.fzXs
+                        text: qsTr("Vues déplacées : décalage de %1 à l'écran, %2 enregistré. Validez pour retenir le nouveau décalage.")
+                            .arg(Sync.pendingSyncOffsetText)
+                            .arg(Sync.syncOffsetText)
+                        font.pixelSize: Theme.fzRead
                         font.weight: Font.DemiBold
                         color: Theme.warn
                         wrapMode: Text.WordWrap
@@ -165,15 +327,15 @@ Rectangle {
 
                     AppLabel {
                         Layout.fillWidth: true
-                        text: qsTr("Placez chaque vue sur le flash, puis validez le décalage entre les deux caméras.")
-                        font.pixelSize: Theme.fzXs
+                        text: qsTr("Placez les deux vues sur un même instant (le flash, ou un geste visible des deux côtés), puis calez-les.")
+                        font.pixelSize: Theme.fzRead
                         color: Theme.textDim
                         wrapMode: Text.WordWrap
                     }
                 }
 
                 SidePanelSection {
-                    title: qsTr("Découpe vidéo (trim)")
+                    title: qsTr("Début et fin utiles")
                     iconName: "cut"
                     info: qsTr("Limite le travail à la partie utile des vidéos, celle réellement filmée sous l'eau. Ce qui est en dehors des bornes début/fin est ignoré par la calibration et par la mesure : moins d'attente, et pas d'images parasites.")
                     Layout.fillWidth: true
@@ -182,7 +344,8 @@ Rectangle {
 
                     PrimaryButton {
                         Layout.fillWidth: true
-                        text: qsTr("Enregistrer In / Out")
+                        text: qsTr("Enregistrer le début et la fin")
+                        quiet: !Sync.trimDirty
                         requires: Sync.bothVideosSelected
                         attention: Sync.trimDirty
                         disabledReason: qsTr("Sélectionnez les deux vidéos (caméra gauche et droite) ci-dessus.")
@@ -196,7 +359,7 @@ Rectangle {
                         text: qsTr("Bornes modifiées, pas encore enregistrées : G %1–%2 · D %3–%4.")
                             .arg(Sync.leftInFrame).arg(Sync.leftOutFrame)
                             .arg(Sync.rightInFrame).arg(Sync.rightOutFrame)
-                        font.pixelSize: Theme.fzXs
+                        font.pixelSize: Theme.fzRead
                         font.weight: Font.DemiBold
                         color: Theme.warn
                         wrapMode: Text.WordWrap
@@ -205,89 +368,7 @@ Rectangle {
                     AppLabel {
                         Layout.fillWidth: true
                         text: qsTr("Mémorise les limites de début et fin des deux vidéos pour la calibration et la mesure.")
-                        font.pixelSize: Theme.fzXs
-                        color: Theme.textDim
-                        wrapMode: Text.WordWrap
-                    }
-                }
-
-                // Résultat de la synchronisation - feedback toujours visible
-                // dès qu'un décalage a été calculé.
-                Rectangle {
-                    Layout.fillWidth: true
-                    visible: Sync.step >= 2
-                    Layout.topMargin: Theme.s2
-                    implicitHeight: syncResultCol.implicitHeight + Theme.s4 * 2
-                    radius: Theme.radiusSm
-                    color: Theme.okSoft
-                    border.color: Theme.ok
-                    border.width: 1
-
-                    ColumnLayout {
-                        id: syncResultCol
-                        anchors.fill: parent
-                        anchors.margins: Theme.s4
-                        spacing: Theme.s1
-
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: Theme.s1
-
-                            AppLabel {
-                                Layout.fillWidth: true
-                                text: qsTr("Résultat synchronisation")
-                                font.pixelSize: Theme.fzXs
-                                font.weight: Font.DemiBold
-                                color: Theme.ok
-                            }
-
-                            InfoDot {
-                                diameter: 14
-                                text: qsTr("Δ est le décalage retenu, en nombre d'images. L'application le rejoue ensuite toute seule pour que les deux vues montrent toujours le même instant. Un Δ faux fausse toutes les mesures : vérifiez que le flash apparaît bien sur les deux images indiquées en dessous.")
-                            }
-                        }
-
-                        Text {
-                            Layout.fillWidth: true
-                            text: qsTr("Δ %1 frames").arg(Sync.syncOffset)
-                            font.family: Theme.monoFamily
-                            font.pixelSize: Theme.fzXl
-                            font.weight: Font.DemiBold
-                            color: Theme.text
-                        }
-
-                        AppLabel {
-                            Layout.fillWidth: true
-                            text: qsTr("Flash G : frame %1 · Flash D : frame %2")
-                                .arg(Sync.leftPinFrame).arg(Sync.rightPinFrame)
-                            font.pixelSize: Theme.fzXs
-                            font.family: Theme.monoFamily
-                            color: Theme.textMuted
-                            wrapMode: Text.WordWrap
-                        }
-                    }
-                }
-
-                SidePanelSection {
-                    title: qsTr("Prochaine étape")
-                    iconName: "next"
-                    info: qsTr("La calibration compare la même scène vue par les deux caméras : elle a donc besoin d'une paire synchronisée. Faites la synchro d'abord, sinon les deux images comparées ne montrent pas le même instant.")
-                    collapsible: false
-                    Layout.fillWidth: true
-
-                    PrimaryButton {
-                        Layout.fillWidth: true
-                        text: qsTr("→ Calibration")
-                        requires: Sync.bothVideosSelected
-                        disabledReason: qsTr("Sélectionnez les deux vidéos (caméra gauche et droite) ci-dessus.")
-                        tooltipText: qsTr("Passe à l'étalonnage stéréo avec les vidéos trimées.")
-                        onClicked: App.goToCalibrationFromSync()
-                    }
-
-                    AppLabel {
-                        Layout.fillWidth: true
-                        text: qsTr("Passe à l'étalonnage stéréo avec les vidéos trimées.")
-                        font.pixelSize: Theme.fzXs
+                        font.pixelSize: Theme.fzRead
                         color: Theme.textDim
                         wrapMode: Text.WordWrap
                     }
@@ -301,82 +382,17 @@ Rectangle {
                 spacing: Theme.s4
 
                 SidePanelSection {
-                    title: qsTr("Vidéos de la mire")
-                    iconName: "video"
-                    info: qsTr("Ce sont les vidéos où l'on promène la planche à damier devant les deux caméras - pas les vidéos de comptage des poissons. La mire doit y apparaître nette, sous plusieurs angles, et sur toute la surface de l'image.")
-                    Layout.fillWidth: true
-                    expanded: true
-
-                    // Import de la paire synchronisée : action principale de
-                    // l'étape, donc un vrai bouton en tête de section. Elle
-                    // était auparavant enfouie dans le menu « ▾ » de chaque
-                    // champ, là où personne ne va la chercher.
-                    PrimaryButton {
-                        Layout.fillWidth: true
-                        text: qsTr("Importer les vidéos")
-                        requires: Calib.syncImportAvailable && !Calib.busy
-                        disabledReason: Calib.busy
-                            ? qsTr("Calibration en cours - patientez ou cliquez « Annuler ».")
-                            : qsTr("Aucune paire synchronisée : terminez d'abord l'étape Synchronisation.")
-                        tooltipText: qsTr("Reprend les deux vidéos enregistrées à l'étape Synchronisation.")
-                        onClicked: Calib.loadVideosFromSync()
-                    }
-
-                    AppLabel {
-                        visible: Calib.videosFromSync
-                        Layout.fillWidth: true
-                        text: Calib.syncFramesLabel.length > 0
-                            ? qsTr("Paire synchronisée · décalage %1 · %2")
-                                .arg(Calib.syncOffsetLabel).arg(Calib.syncFramesLabel)
-                            : qsTr("Paire synchronisée · décalage %1").arg(Calib.syncOffsetLabel)
-                        font.pixelSize: Theme.fzXs
-                        font.weight: Font.DemiBold
-                        color: Theme.ok
-                        wrapMode: Text.WordWrap
-                    }
-
-                    SidePanelField {
-                        label: qsTr("Caméra gauche")
-                        value: root.fileName(Calib.leftVideo)
-                        subtitle: Calib.leftVideo.length === 0
-                            ? ""
-                            : (Calib.videosFromSync ? "" : qsTr("Import manuel (PC)"))
-                        onActivated: Calib.pickLeftVideo()
-                        menuItems: [
-                            { id: "pickPc", text: qsTr("Choisir sur le PC…") }
-                        ]
-                        onMenuTriggered: (id) => {
-                            if (id === "pickPc") Calib.pickLeftVideo()
-                        }
-                    }
-
-                    SidePanelField {
-                        label: qsTr("Caméra droite")
-                        value: root.fileName(Calib.rightVideo)
-                        subtitle: Calib.rightVideo.length === 0
-                            ? ""
-                            : (Calib.videosFromSync ? "" : qsTr("Import manuel (PC)"))
-                        onActivated: Calib.pickRightVideo()
-                        menuItems: [
-                            { id: "pickPc", text: qsTr("Choisir sur le PC…") }
-                        ]
-                        onMenuTriggered: (id) => {
-                            if (id === "pickPc") Calib.pickRightVideo()
-                        }
-                    }
-                }
-
-                SidePanelSection {
-                    title: qsTr("Calibration")
+                    objectName: "calibSettingsSection"
+                    title: qsTr("Réglages")
                     iconName: "calibrate"
                     info: qsTr("La calibration mesure où sont les deux caméras l'une par rapport à l'autre et corrige la déformation de leurs objectifs. C'est elle qui permet ensuite de traduire des pixels en millimètres : sans calibration, aucune mesure de taille n'est possible.")
                     Layout.fillWidth: true
 
                     SidePanelField {
-                        label: qsTr("Mire ChArUco")
-                        info: qsTr("La mire est la planche à damier imprimée que l'on filme. L'application y reconnaît des cases dont elle connaît la taille réelle : c'est la référence qui donne l'échelle. Ces réglages doivent décrire exactement la planche imprimée, sinon toutes les mesures seront fausses.
+                        label: qsTr("Mire")
+                        info: qsTr("La mire est la planche à damier imprimée que l'on filme (terme technique : mire ChArUco). L'application y reconnaît des cases dont elle connaît la taille réelle : c'est la référence qui donne l'échelle. Ces réglages doivent décrire exactement la planche imprimée, sinon toutes les mesures seront fausses.
 
-Au lancement, l'analyse essaie d'abord la grille saisie ici. Si elle n'y voit pas assez de coins, elle balaie les grilles de 3 à 13 colonnes sur 3 à 9 lignes - sans changer la taille de case ni le dictionnaire ArUco - et propose celle qui colle aux marqueurs vus. Elle ne l'applique jamais toute seule : la proposition s'affiche ici, à vous de la valider.")
+Au lancement, l'analyse essaie d'abord la grille saisie ici. Si elle n'y voit pas assez de coins, elle balaie les grilles de 3 à 13 colonnes sur 3 à 9 lignes - sans changer la taille de case ni la famille de marqueurs - et propose celle qui colle aux marqueurs vus. Elle ne l'applique jamais toute seule : la proposition s'affiche ici, à vous de la valider.")
                         value: Settings.charucoSummary
                         onActivated: App.openCharucoSettings()
                     }
@@ -395,7 +411,7 @@ Au lancement, l'analyse essaie d'abord la grille saisie ici. Si elle n'y voit pa
                                 .arg(Calib.charucoSuggestionLabel)
                                 .arg(Settings.charucoSquaresX)
                                 .arg(Settings.charucoSquaresY)
-                            font.pixelSize: Theme.fzXs
+                            font.pixelSize: Theme.fzSm
                             font.weight: Font.DemiBold
                             color: Theme.warn
                             wrapMode: Text.WordWrap
@@ -430,49 +446,6 @@ Au lancement, l'analyse essaie d'abord la grille saisie ici. Si elle n'y voit pa
                         value: Settings.calibSettingsSummary
                         onActivated: App.openCalibScanSettings()
                     }
-
-                    PrimaryButton {
-                        Layout.fillWidth: true
-                        Layout.topMargin: Theme.s2
-                        text: Calib.busy
-                            ? qsTr("Calibration…")
-                            : qsTr("Lancer la calibration")
-                        requires: Calib.bothVideosSelected && !Calib.busy
-                        disabledReason: Calib.busy
-                            ? qsTr("Calibration déjà en cours - patientez ou cliquez « Annuler ».")
-                            : qsTr("Sélectionnez les deux vidéos de mire (caméra gauche et droite) ci-dessus.")
-                        tooltipText: qsTr("Analyse la mire ChArUco et calcule les paramètres stéréo.")
-                        onClicked: Calib.runCalibration()
-                    }
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: Theme.s1
-
-                        AppLabel {
-                            Layout.fillWidth: true
-                            text: Calib.rmseStereo >= 0
-                                ? qsTr("Erreur (RMSE) %1 px - sous 1 px c'est excellent").arg(Calib.rmseStereo.toFixed(2))
-                                : qsTr("Erreur (RMSE) attendue : moins de 1 px")
-                            font.pixelSize: Theme.fzXs
-                            color: Theme.textDim
-                            wrapMode: Text.WordWrap
-                        }
-
-                        InfoDot {
-                            diameter: 14
-                            text: qsTr("Le RMSE dit de combien l'application se trompe quand elle replace les cases de la mire sur l'image : c'est une erreur moyenne, exprimée en pixels. Plus il est petit, mieux c'est. Sous 1 pixel c'est excellent ; au-delà de 5, refaites la calibration en filmant la mire sous plus d'angles et jusqu'aux bords de l'image.")
-                        }
-                    }
-
-                    GhostButton {
-                        Layout.fillWidth: true
-                        text: qsTr("Annuler")
-                        requires: Calib.busy
-                        disabledReason: qsTr("Aucune calibration en cours.")
-                        tooltipText: qsTr("Interrompt le calcul en cours.")
-                        onClicked: Calib.cancel()
-                    }
                 }
             }
 
@@ -482,229 +455,12 @@ Au lancement, l'analyse essaie d'abord la grille saisie ici. Si elle n'y voit pa
                 Layout.fillWidth: true
                 spacing: Theme.s4
 
-                // Contexte de la session en premier : les champs sont ceux de
-                // la session active et s'enregistrent en quittant le champ.
                 SidePanelSection {
-                    id: sessionSection
-                    title: qsTr("Session")
-                    iconName: "folder"
-                    info: qsTr("Les infos s'enregistrent seules ; les vidéos ouvertes rejoignent la session active.")
-                    expanded: true
-                    Layout.fillWidth: true
-
-                    readonly property bool rightMissing: Measure.leftVideo.length > 0
-                                                         && Measure.rightVideo.length === 0
-
-                    // Un seul bandeau : ce qui empêche la paire chargée de
-                    // rejoindre la session active.
-                    Rectangle {
-                        objectName: "sessionBanner"
-                        Layout.fillWidth: true
-                        visible: !Sessions.hasActiveSession || sessionSection.rightMissing || Sessions.busy
-                        implicitHeight: sessionBannerCol.implicitHeight + Theme.s3 * 2
-                        radius: Theme.radiusSm
-                        color: Sessions.busy ? Theme.accentSoft : Theme.warnSoft
-                        border.width: 1
-                        border.color: Sessions.busy ? Theme.accent : Theme.warn
-
-                        ColumnLayout {
-                            id: sessionBannerCol
-                            anchors.fill: parent
-                            anchors.margins: Theme.s3
-                            spacing: Theme.s2
-
-                            AppLabel {
-                                Layout.fillWidth: true
-                                text: {
-                                    if (!Sessions.hasActiveSession)
-                                        return qsTr("Aucune session active")
-                                    if (Sessions.busy)
-                                        return qsTr("Ajout des vidéos à la session…")
-                                    return qsTr("Vidéo droite absente")
-                                }
-                                font.pixelSize: Theme.fzXs
-                                font.weight: Font.DemiBold
-                                color: Sessions.busy ? Theme.accentText : Theme.warn
-                                wrapMode: Text.WordWrap
-                            }
-
-                            PrimaryButton {
-                                Layout.fillWidth: true
-                                small: true
-                                visible: !Sessions.hasActiveSession
-                                text: qsTr("Choisir ou créer une session")
-                                onClicked: App.currentPage = 7
-                            }
-                        }
-                    }
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: Theme.s2
-                        AppLabel {
-                            Layout.fillWidth: true
-                            text: qsTr("Lieu (obligatoire)")
-                            color: Data.sessionSite.length > 0 ? Theme.textMuted : Theme.warn
-                            font.pixelSize: Theme.fzXs
-                        }
-                        InfoDot {
-                            diameter: 14
-                            text: qsTr("Le site de plongée ou le point de dépôt du banc de caméras. Sans lieu, impossible de comparer des sessions ou de publier les observations.")
-                        }
-                    }
-                    AppTextField {
-                        objectName: "sessionSiteField"
-                        Layout.fillWidth: true
-                        enabled: Sessions.hasActiveSession
-                        text: Data.sessionSite
-                        onTextEdited: Data.sessionSite = text
-                        onEditingFinished: Data.saveSessionFields()
-                    }
-                    AppLabel { text: qsTr("Titre"); color: Theme.textMuted; font.pixelSize: Theme.fzXs }
-                    AppTextField {
-                        Layout.fillWidth: true
-                        enabled: Sessions.hasActiveSession
-                        text: Data.sessionTitle
-                        onTextEdited: Data.sessionTitle = text
-                        onEditingFinished: Data.saveSessionFields()
-                    }
-                    AppLabel {
-                        text: qsTr("Date (obligatoire)")
-                        color: Data.sessionDate.length > 0 ? Theme.textMuted : Theme.warn
-                        font.pixelSize: Theme.fzXs
-                    }
-                    AppTextField {
-                        Layout.fillWidth: true
-                        enabled: Sessions.hasActiveSession
-                        text: Data.sessionDate
-                        font.family: Theme.monoFamily
-                        onTextEdited: Data.sessionDate = text
-                        onEditingFinished: Data.saveSessionFields()
-                    }
-                    AppLabel { text: qsTr("Notes"); color: Theme.textMuted; font.pixelSize: Theme.fzXs }
-                    AppTextField {
-                        Layout.fillWidth: true
-                        enabled: Sessions.hasActiveSession
-                        text: Data.sessionNotes
-                        onTextEdited: Data.sessionNotes = text
-                        onEditingFinished: Data.saveSessionFields()
-                    }
-
-                    RowLayout {
-                        Layout.fillWidth: true
-                        spacing: Theme.s2
-                        GhostButton {
-                            Layout.fillWidth: true
-                            fill: true
-                            small: true
-                            visible: Sessions.hasActiveSession
-                            text: qsTr("Changer de session")
-                            tooltipText: qsTr("Ouvre la page Sessions : sorties à venir, en cours et terminées.")
-                            onClicked: App.currentPage = 7
-                        }
-                        GhostButton {
-                            small: true
-                            text: qsTr("Dossier DB")
-                            requires: Data.dbAvailable
-                            disabledReason: qsTr("Base d'annotations indisponible.")
-                            tooltipText: qsTr("Ouvre le dossier contenant le fichier SQLite.")
-                            onClicked: Data.openDbFolder()
-                        }
-                    }
-                }
-
-                SidePanelSection {
-                    title: qsTr("Vidéos")
-                    iconName: "video"
-                    info: qsTr("La paire de vidéos à annoter. « Charger depuis Sync » reprend les vidéos et le décalage calculés à l'étape Synchronisation : c'est la voie normale, celle qui garantit que les deux vues montrent le même instant.")
-                    Layout.fillWidth: true
-
-                    AppLabel {
-                        visible: Measure.videosFromSync
-                        Layout.fillWidth: true
-                        text: qsTr("Paire synchronisée · Δ %1").arg(Measure.syncOffsetLabel)
-                        font.pixelSize: Theme.fzXs
-                        font.weight: Font.DemiBold
-                        color: Theme.ok
-                        wrapMode: Text.WordWrap
-                    }
-
-                    SidePanelField {
-                        label: qsTr("Caméra gauche")
-                        value: root.fileName(Measure.leftVideo)
-                        subtitle: Measure.leftVideoSourceHint
-                        onActivated: Measure.pickLeftVideo()
-                        menuItems: [
-                            { id: "fromSync", text: qsTr("Charger depuis Sync") },
-                            { id: "pickPc", text: qsTr("Choisir sur le PC…") },
-                            { id: "reload", text: qsTr("Recharger dernière paire") }
-                        ]
-                        onMenuTriggered: (id) => {
-                            if (id === "fromSync") Measure.loadVideosFromSync()
-                            else if (id === "pickPc") Measure.pickLeftVideo()
-                            else if (id === "reload") Measure.refresh("", "")
-                        }
-                    }
-
-                    SidePanelField {
-                        label: qsTr("Caméra droite")
-                        value: root.fileName(Measure.rightVideo)
-                        subtitle: Measure.rightVideoSourceHint
-                        onActivated: Measure.pickRightVideo()
-                        menuItems: [
-                            { id: "fromSync", text: qsTr("Charger depuis Sync") },
-                            { id: "pickPc", text: qsTr("Choisir sur le PC…") },
-                            { id: "reload", text: qsTr("Recharger dernière paire") }
-                        ]
-                        onMenuTriggered: (id) => {
-                            if (id === "fromSync") Measure.loadVideosFromSync()
-                            else if (id === "pickPc") Measure.pickRightVideo()
-                            else if (id === "reload") Measure.refresh("", "")
-                        }
-                    }
-
-                    // Quelle calibration la mesure utilise vraiment. Deux
-                    // calibrations pour la meme paire de videos etaient
-                    // indistinguables : rien a l'ecran ne disait laquelle
-                    // etait chargee, ni quand elle avait ete faite.
-                    ColumnLayout {
-                        Layout.fillWidth: true
-                        spacing: Theme.s1
-                        Layout.topMargin: Theme.s1
-
-                        RowLayout {
-                            Layout.fillWidth: true
-                            spacing: Theme.s1
-                            AppLabel {
-                                Layout.fillWidth: true
-                                text: qsTr("Calibration utilisée")
-                                font.pixelSize: Theme.fzXs
-                                color: Theme.textDim
-                            }
-                            InfoDot {
-                                diameter: 14
-                                text: qsTr("La calibration réellement chargée par la mesure, avec la date à laquelle elle a été faite. Une archive importée garde la date de sa calibration d'origine, pas celle de l'import. Le dossier exact est écrit dans la console à chaque chargement.")
-                            }
-                        }
-
-                        AppLabel {
-                            Layout.fillWidth: true
-                            text: Measure.calibrationSummary.length > 0
-                                ? Measure.calibrationSummary
-                                : qsTr("Aucune calibration complète - passez par l'onglet Calibration.")
-                            font.pixelSize: Theme.fzXs
-                            font.family: Theme.monoFamily
-                            color: Measure.calibrationSummary.length > 0
-                                ? Theme.ok
-                                : Theme.warn
-                            wrapMode: Text.WordWrap
-                        }
-                    }
-                }
-
-                SidePanelSection {
+                    objectName: "measureDetectionSection"
                     title: qsTr("Détection IA")
                     iconName: "detect"
+                    // Lot S : seule section du tiroir, toujours ouverte.
+                    expanded: true
                     info: qsTr("L'IA propose des cadres autour des poissons qu'elle croit reconnaître. Elle ne décide rien : vous gardez ce qui est juste, vous ignorez le reste, et vous encadrez vous-même à la souris ce qu'elle a raté.")
                     Layout.fillWidth: true
 
@@ -735,7 +491,12 @@ Au lancement, l'analyse essaie d'abord la grille saisie ici. Si elle n'y voit pa
                             textRole: "label"
                             model: Detectors.models.filter(function(m) { return m.usable })
                             currentIndex: model.findIndex(function(m) { return m.id === Detectors.activeId })
-                            onActivated: function(i) { Detectors.setActive(model[i].id) }
+                            onActivated: function(i) {
+                                const id = model[i].id
+                                Detectors.setActive(id)
+                                if (Detectors.activeId === id)
+                                    Settings.reportSaved()
+                            }
                         }
 
                         AppLabel {
@@ -748,6 +509,19 @@ Au lancement, l'analyse essaie d'abord la grille saisie ici. Si elle n'y voit pa
                             font.pixelSize: Theme.fzXs
                             color: Detectors.ready ? Theme.textDim : Theme.warn
                             wrapMode: Text.WordWrap
+                        }
+
+                        // Le détecteur choisi n'a pas ses poids ici, un autre
+                        // est prêt : le geste qui règle le problème, à côté
+                        // de la phrase qui le nomme (detector_controller).
+                        PrimaryButton {
+                            objectName: "useSuggestedDetectorButton"
+                            Layout.fillWidth: true
+                            small: true
+                            visible: !Detectors.ready && Detectors.suggestedLabel.length > 0
+                            text: qsTr("Utiliser %1").arg(Detectors.suggestedLabel)
+                            tooltipText: qsTr("Choisit ce détecteur, prêt sur ce PC, à la place de celui qui n'a pas ses poids.")
+                            onClicked: Detectors.useSuggested()
                         }
 
                         // Un re-entrainement ecrase le fichier de poids sans
@@ -845,62 +619,6 @@ Au lancement, l'analyse essaie d'abord la grille saisie ici. Si elle n'y voit pa
                         wrapMode: Text.WordWrap
                     }
                 }
-
-                SidePanelSection {
-                    title: qsTr("Affichage")
-                    iconName: "eye"
-                    info: qsTr("La longueur est calculée en relief : le même point du poisson, pointé sur l'image de gauche puis sur celle de droite, donne sa position dans l'espace. La distance entre les points A et B est ensuite donnée en millimètres.")
-                    Layout.fillWidth: true
-
-                    SidePanelToggle {
-                        text: qsTr("Lignes de contrôle (épipolaires)")
-                        info: qsTr("Affiche des repères horizontaux : un même point du poisson doit se retrouver à la même hauteur sur les deux images. Si ce n'est pas le cas, la calibration est à refaire - et les mesures seront fausses.")
-                        checked: Measure.epipolar
-                        onToggled: Measure.toggleEpipolar()
-                    }
-
-                }
-
-                SidePanelSection {
-                    title: qsTr("Stats session")
-                    iconName: "chart"
-                    info: qsTr("Résumé écologique sans prétendre compter des individus uniques. MaxN est uniquement le maximum de poissons visibles simultanément sur UNE frame validée ; le registre contient des observations, pas un total de poissons.")
-                    Layout.fillWidth: true
-
-                    AppLabel {
-                        Layout.fillWidth: true
-                        text: Data.sessionMaxVisibleFish >= 0
-                            ? qsTr("MaxN (une frame validée) : %1").arg(Data.sessionMaxVisibleFish)
-                            : qsTr("MaxN (une frame validée) : -")
-                        font.family: Theme.monoFamily
-                        font.pixelSize: Theme.fzSm
-                    }
-
-                    AppLabel {
-                        Layout.fillWidth: true
-                        text: Data.sessionStatsSummary.length > 0
-                            ? Data.sessionStatsSummary
-                            : qsTr("Validez au moins un comptage de frame")
-                        font.pixelSize: Theme.fzXs
-                        color: Theme.textDim
-                        wrapMode: Text.WordWrap
-                    }
-                }
-
-                SidePanelSection {
-                    title: qsTr("Journal")
-                    iconName: "list"
-                    info: qsTr("Trace détaillée de ce que fait l'application : détections, suivi, erreurs. À ouvrir quand quelque chose ne se passe pas comme prévu, et à recopier si vous demandez de l'aide.")
-                    Layout.fillWidth: true
-
-                    ConsolePanel {
-                        Layout.fillWidth: true
-                        expanded: false
-                        bodyHeight: 100
-                        logModel: Fish.logs
-                        autoScroll: true
-                    }
-                }
             }
 
             // ── Hub Pro ───────────────────────────────────────────
@@ -912,7 +630,7 @@ Au lancement, l'analyse essaie d'abord la grille saisie ici. Si elle n'y voit pa
                 SidePanelSection {
                     title: qsTr("Entraînement avancé")
                     iconName: "detect"
-                    info: qsTr("Réservé à l'administration du modèle. L'export normal se fait uniquement dans l'onglet « Fin de session ».")
+                    info: qsTr("Réservé à l'administration du modèle. L'export ordinaire d'une session se fait dans Données, onglet « Export ».")
                     Layout.fillWidth: true
 
                     PrimaryButton {

@@ -16,14 +16,17 @@ Item {
         contentWidth: availableWidth
 
         ColumnLayout {
-            width: libraryScroll.availableWidth
+            // Même largeur et même centrage que l'onglet Export (R-ÉCRAN).
+            width: Theme.fitWidth(libraryScroll.availableWidth, Theme.pageMaxWidth)
+            x: Theme.centerX(libraryScroll.availableWidth, width)
             spacing: Theme.s4
 
             AppCard {
                 Layout.fillWidth: true
+                Layout.maximumWidth: Number.POSITIVE_INFINITY
                 title: qsTr("Bibliothèque Fishial locale")
                 iconName: "fish"
-                subtitle: qsTr("%1 espèce(s) sur ce PC").arg(Data.galleryCount)
+                subtitle: qsTr("%1 sur ce PC").arg(Theme.plural(Data.galleryCount, qsTr("espèce"), qsTr("espèces")))
                 info: qsTr("Vos images validées complètent la reconnaissance locale, même si l'espèce existe déjà dans Fishial. Toutes les sessions de ce poste sont réunies. Les références déjà calculées sont conservées.")
 
                 ColumnLayout {
@@ -37,8 +40,9 @@ Item {
                             AppLabel {
                                 Layout.fillWidth: true
                                 text: Data.fishialPendingImages > 0
-                                    ? qsTr("%1 nouvelle(s) image(s) à ajouter pour %2 espèce(s). Toutes les sessions sont incluses.")
-                                        .arg(Data.fishialPendingImages).arg(Data.fishialPendingSpecies)
+                                    ? qsTr("%1 à ajouter pour %2. Toutes les sessions sont incluses.")
+                                        .arg(Theme.plural(Data.fishialPendingImages, qsTr("nouvelle image"), qsTr("nouvelles images")))
+                                        .arg(Theme.plural(Data.fishialPendingSpecies, qsTr("espèce"), qsTr("espèces")))
                                     : qsTr("Aucune nouvelle image pour les espèces ayant atteint le seuil.")
                                 color: Theme.textMuted
                                 wrapMode: Text.WordWrap
@@ -60,11 +64,7 @@ Item {
                                     tooltipText: qsTr("Ajoute les images validées des espèces éligibles, y compris celles déjà connues de Fishial. Les anciennes références sont conservées.")
                                     onClicked: Data.promoteAllNewFishialImages()
                                 }
-                                GhostButton {
-                                    text: qsTr("Actualiser")
-                                    small: true
-                                    onClicked: Data.refreshGallery()
-                                }
+
                                 GhostButton {
                                     text: qsTr("Exporter les images Fishial")
                                     small: true
@@ -77,13 +77,6 @@ Item {
                                     small: true
                                     onClicked: root.advancedOpen = !root.advancedOpen
                                 }
-                            }
-                            AppLabel {
-                                Layout.fillWidth: true
-                                text: qsTr("Rouge : seuil non atteint · Orange : nouvelles images · Vert : à jour")
-                                color: Theme.textDim
-                                font.pixelSize: Theme.fzXs
-                                wrapMode: Text.WordWrap
                             }
                         }
                     }
@@ -140,7 +133,11 @@ Item {
                                 to: 50
                                 value: Data.fishialMinRefs
                                 enabled: Data.fishialProjectState !== "running"
-                                onValueModified: Data.fishialMinRefs = value
+                                onValueModified: {
+                                    Data.fishialMinRefs = value
+                                    if (Data.fishialMinRefs === value)
+                                        Settings.reportSaved()
+                                }
                             }
                             Item { Layout.fillWidth: true }
                         }
@@ -198,8 +195,10 @@ Item {
                                         }
                                         AppLabel {
                                             Layout.fillWidth: true
-                                            text: qsTr("%1 image(s) conservée(s) · %2 référence(s) locale(s) · %3 nouvelle(s)")
-                                                .arg(cropCount).arg(refCount).arg(pendingCount)
+                                            text: qsTr("%1 · %2 · %3")
+                                                .arg(Theme.plural(cropCount, qsTr("image conservée"), qsTr("images conservées")))
+                                                .arg(Theme.plural(refCount, qsTr("référence locale"), qsTr("références locales")))
+                                                .arg(Theme.plural(pendingCount, qsTr("nouvelle"), qsTr("nouvelles")))
                                             color: Theme.textDim
                                             font.pixelSize: Theme.fzXs
                                             wrapMode: Text.WordWrap
@@ -215,6 +214,8 @@ Item {
                                             ? (refCount > 0 ? qsTr("Ajouter les nouvelles images") : qsTr("Ajouter à Fishial"))
                                             : (activeInFishial ? qsTr("À jour") : qsTr("Ajouter à Fishial"))
                                         small: true
+                                        // Un seul bouton plein : « Ajouter toutes les nouvelles images ».
+                                        quiet: true
                                         requires: pendingCount > 0 && readyForFishial
                                             && Data.fishialProjectState !== "running" && !ProTools.busy
                                         disabledReason: ProTools.busy
@@ -238,10 +239,23 @@ Item {
                         }
                     }
 
+                    // Attentes : la ligne commune (ajout à Fishial, export, import).
+                    ProgressLine {
+                        Layout.fillWidth: true
+                        visible: Data.fishialProjectState === "running"
+                        text: Data.fishialProjectMessage
+                    }
+                    ProgressLine {
+                        Layout.fillWidth: true
+                        visible: ProTools.lastExport.kind.indexOf("fishial") === 0
+                            && ProTools.lastExport.status === "running"
+                        text: ProTools.lastExport.kind === "fishial_local_import"
+                            ? qsTr("Import du Fishial local en cours…") : qsTr("Export Fishial en cours…")
+                    }
                     AppLabel {
                         objectName: "fishialProjectStatusLabel"
                         Layout.fillWidth: true
-                        visible: Data.fishialProjectState !== "idle"
+                        visible: Data.fishialProjectState !== "idle" && Data.fishialProjectState !== "running"
                         text: Data.fishialProjectMessage
                         color: Data.fishialProjectState === "error" ? Theme.danger : Theme.textDim
                         wrapMode: Text.WordWrap
@@ -250,14 +264,11 @@ Item {
                     ColumnLayout {
                         Layout.fillWidth: true
                         visible: ProTools.lastExport.kind.indexOf("fishial") === 0
-                            && ProTools.lastExport.status !== "idle"
+                            && ProTools.lastExport.status !== "idle" && ProTools.lastExport.status !== "running"
                         spacing: Theme.s1
                         AppLabel {
                             Layout.fillWidth: true
-                            text: ProTools.lastExport.status === "running"
-                                ? (ProTools.lastExport.kind === "fishial_local_import"
-                                    ? qsTr("Import du Fishial local en cours…") : qsTr("Export Fishial en cours…"))
-                                : ProTools.lastExport.status === "success"
+                            text: ProTools.lastExport.status === "success"
                                 ? (ProTools.lastExport.kind === "fishial"
                                     ? qsTr("Images Fishial exportées.") : ProTools.fishialTransferSummary)
                                 : ProTools.lastExport.error

@@ -3,72 +3,65 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import AquaMeasure
 
-// Bilan et export de la session, affichés à côté du registre.
+// Export de la session (lot S : le bilan vit dans Sessions, le registre dans
+// Mesure). Quatre paquets (tableaux, jeu de détection, jeu de suivi et
+// comportements, jeu broutage), progression, annulation, puis le dossier à
+// ouvrir.
 Item {
     id: root
     property bool advancedOpen: false
     property string lastNotifiedDirectory: ""
-    property var exportFormats: [
-        {
-            id: "coco",
-            label: qsTr("COCO - détection"),
-            description: qsTr("Images JPEG et bounding boxes pour entraîner un détecteur.")
-        },
-        {
-            id: "tracking",
-            label: qsTr("COCO-VID - tracking"),
-            description: qsTr("Trajectoires et actions sur piste à leur frame exacte. Copie MOTChallenge incluse.")
-        },
-        {
-            id: "csv",
-            label: qsTr("CSV - données de session"),
-            description: qsTr("Mesures, pistes, actions et comptages MaxN dans des tables CSV reliées pour Excel.")
-        }
-    ]
-
-    function formatIndex(formatId) {
-        for (let i = 0; i < exportFormats.length; ++i) {
-            if (exportFormats[i].id === formatId)
-                return i
-        }
-        return 0
-    }
-
-    function selectedFormat() {
-        return exportFormats[formatIndex(ProTools.sessionExportFormat)]
-    }
 
     function exportButtonText() {
         if (ProTools.busy)
             return qsTr("Export en cours…")
+        // Le bouton dit ce qu'on obtient ; le nom des formats (COCO, YOLO,
+        // MOT) reste dans la bulle du choix, pour l'expert.
         if (ProTools.sessionExportFormat === "tracking")
-            return qsTr("Exporter en COCO-VID")
+            return qsTr("Exporter les images du suivi")
+        if (ProTools.sessionExportFormat === "grazing")
+            return qsTr("Exporter le jeu broutage")
         if (ProTools.sessionExportFormat === "csv")
-            return qsTr("Exporter en CSV")
-        return qsTr("Exporter en COCO")
+            return qsTr("Exporter les tableaux")
+        return qsTr("Exporter les images des poissons")
     }
 
     readonly property bool hasSession: Sessions.selectedId.length > 0
+
+    readonly property bool trackingEmpty: ProTools.sessionExportFormat === "tracking"
+        && Sessions.selectedTrackCount <= 0 && Sessions.selectedEventCount <= 0
+    // Jeu broutage : il faut un poisson suivi et un événement pointé ; un
+    // événement sans piste seul donnerait zéro exemple (échec dit à la fin).
+    readonly property bool grazingEmpty: ProTools.sessionExportFormat === "grazing"
+        && (Sessions.selectedTrackCount <= 0 || Sessions.selectedEventCount <= 0)
     readonly property string exportDisabledReason: !root.hasSession
         ? qsTr("Créez ou sélectionnez une session.")
         : Sessions.selectedPairCount <= 0
         ? qsTr("Ajoutez au moins une paire de vidéos à cette session.")
-        : ProTools.sessionExportFormat === "tracking" && Sessions.selectedTrackCount <= 0
-        ? qsTr("Cette session ne contient encore aucune piste de tracking.")
+        : root.trackingEmpty
+        ? qsTr("Cette session n'a encore ni piste ni événement.")
+        : root.grazingEmpty
+        ? qsTr("Suivez un poisson et pointez un broutage ou une bouchée sur sa piste.")
         : ProTools.busy
         ? qsTr("Un export est déjà en cours.") : ""
 
     AppCard {
-        anchors.fill: parent
+        id: exportCard
+        objectName: "dataExportCard"
+        // Lot S3 : la carte s'arrête sous son contenu ; elle ne s'étire plus
+        // sur toute la hauteur de la page.
+        anchors.top: parent.top
+        anchors.left: parent.left
+        anchors.right: parent.right
+        height: Math.min(parent.height, Math.ceil(exportCard.contentHeight))
         wide: true
-        title: qsTr("Résumé et export")
+        title: qsTr("Exporter la session")
         iconName: "export"
         subtitle: root.hasSession
             ? qsTr("%1 · annotateur : %2")
                 .arg(Sessions.selectedName)
                 .arg(Annotator.currentName.length > 0 ? Annotator.currentName : qsTr("non renseigné"))
             : qsTr("Aucune session active")
-        info: qsTr("Choisissez le résultat voulu, puis exportez. Chaque export crée un dossier autonome et indique clairement où il se trouve.")
 
         ColumnLayout {
             Layout.fillWidth: true
@@ -76,36 +69,198 @@ Item {
             Layout.minimumHeight: 0
             spacing: Theme.s3
 
-            // Le bilan défile ; les commandes d'export restent en bas.
-            ScrollView {
-                id: summaryScroll
-                objectName: "dataExportScrollView"
+            // Lot S : l'écran d'export. Quatre cartes, un bouton.
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                spacing: Theme.s4
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    spacing: Theme.s2
+
+                    TrainingExportChoices {
+                        id: exportFormatSelector
+                        objectName: "sessionExportFormatSelector"
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        cards: true
+                        Layout.fillHeight: false
+                        enabledChoices: !ProTools.busy
+                    }
+                }
+
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    spacing: Theme.s2
+
+                    ExportProgressRow {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                    }
+
+                    PrimaryButton {
+                        objectName: "sessionExportButton"
+                        Layout.fillWidth: true
+                        Layout.maximumWidth: Theme.sz(420)
+                        large: true
+                        text: root.exportButtonText()
+                        requires: root.hasSession
+                            && Sessions.selectedPairCount > 0
+                            && !root.trackingEmpty
+                            && !root.grazingEmpty
+                            && !ProTools.busy
+                        disabledReason: root.exportDisabledReason
+                        tooltipText: exportFormatSelector.description(ProTools.sessionExportFormat)
+                        onClicked: ProTools.exportSession(Sessions.selectedId)
+                    }
+
+                    // Où l'export sera écrit : le dossier par défaut, ou celui
+                    // choisi une fois (« Exporter vers… »), retenu ensuite.
+                    RowLayout {
+                        objectName: "exportDestinationRow"
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        visible: typeof ProTools.exportDirectory === "string"
+                        spacing: Theme.s2
+                        SessionBar.Glyph {
+                            Layout.preferredWidth: Theme.s4
+                            Layout.preferredHeight: Theme.s4
+                            Layout.alignment: Qt.AlignVCenter
+                            name: "folder"
+                            tint: Theme.textMuted
+                        }
+                        AppLabel {
+                            id: exportDestinationLabel
+                            objectName: "exportDestinationLabel"
+                            Layout.fillWidth: true
+                            Layout.minimumWidth: 0
+                            Layout.maximumWidth: implicitWidth
+                            text: String(ProTools.exportDirectory || "")
+                            color: Theme.textMuted
+                            font.family: Theme.monoFamily
+                            font.pixelSize: Theme.fzXs
+                            wrapMode: Text.NoWrap
+                            elide: Text.ElideMiddle
+                            HoverHandler { id: destinationHover }
+                            ToolTip.visible: destinationHover.hovered && exportDestinationLabel.truncated
+                            ToolTip.delay: 400
+                            ToolTip.text: exportDestinationLabel.text
+                        }
+                        GhostButton {
+                            objectName: "exportDestinationButton"
+                            link: true
+                            small: true
+                            enabled: !ProTools.busy
+                            text: qsTr("Exporter vers…")
+                            tooltipText: qsTr("Choisir le dossier où écrire les exports. Il est retenu pour les suivants.")
+                            onClicked: ProTools.chooseExportDirectory()
+                        }
+                        GhostButton {
+                            objectName: "exportDestinationResetButton"
+                            visible: ProTools.exportDirectoryIsDefault === false
+                            link: true
+                            small: true
+                            enabled: !ProTools.busy
+                            text: qsTr("Dossier par défaut")
+                            onClicked: ProTools.resetExportDirectory()
+                        }
+                        Item { Layout.fillWidth: true }
+                    }
+
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        spacing: Theme.s2
+
+                        GhostButton {
+                            objectName: "advancedExportSettingsButton"
+                            text: root.advancedOpen ? qsTr("Masquer les réglages") : qsTr("Réglages avancés")
+                            small: true
+                            Layout.alignment: Qt.AlignLeft
+                            onClicked: {
+                                root.advancedOpen = !root.advancedOpen
+                                if (root.advancedOpen) summaryScroll.contentItem.contentY = 0
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Sous le bouton : le résultat du dernier export, une vidéo
+            // manquante, les réglages avancés. Cette zone défile seule.
+            Item {
+                id: summaryArea
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 Layout.minimumHeight: 0
-                Layout.preferredHeight: 0
+                Layout.preferredHeight: summaryColumn.implicitHeight
+                readonly property var flick: summaryScroll.contentItem
+                readonly property bool more: flick
+                    && flick.contentHeight - flick.contentY - flick.height > 1
+                readonly property bool overflows: flick && flick.contentHeight - flick.height > 1
+
+            ScrollView {
+                id: summaryScroll
+                objectName: "dataExportScrollView"
+                anchors.fill: parent
                 clip: true
                 contentWidth: availableWidth
                 ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+                ScrollBar.vertical.policy: summaryArea.overflows ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded
 
+                // La barre visible ne recouvre pas les nombres de droite.
                 ColumnLayout {
+                    id: summaryColumn
                     width: summaryScroll.availableWidth
+                        - (summaryArea.overflows ? summaryScroll.ScrollBar.vertical.width + Theme.s1 : 0)
                     spacing: Theme.s3
+                    // Le résultat du dernier export, sous le format qui l'a
+                    // produit seulement (un autre format choisi repart à neuf).
                     ColumnLayout {
+                        objectName: "sessionExportResult"
                         Layout.fillWidth: true
                         visible: ProTools.lastExport.kind === "session"
                             && ProTools.lastExport.status !== "idle"
+                            && ProTools.lastExport.status !== "running"
+                            && String(ProTools.lastExport.format || "") === ProTools.sessionExportFormat
                         spacing: Theme.s1
                         AppLabel {
+                            objectName: "sessionExportStatus"
                             Layout.fillWidth: true
-                            text: ProTools.lastExport.status === "running"
-                                ? qsTr("Création du paquet en cours…")
-                                : ProTools.lastExport.status === "success"
-                                ? qsTr("Export terminé. Ouvrez le dossier pour vérifier son contenu.")
+                            // Une partie promise manque : jamais « terminé » sans le dire.
+                            text: ProTools.lastExport.status === "success"
+                                ? (ProTools.lastExport.incomplete
+                                    ? qsTr("L'export s'est terminé avec des manques :")
+                                    : qsTr("Export terminé. Ouvrez le dossier pour vérifier son contenu."))
                                 : ProTools.lastExport.error
                             color: ProTools.lastExport.status === "success"
-                                ? Theme.ok
+                                ? (ProTools.lastExport.incomplete ? Theme.warn : Theme.ok)
                                 : (ProTools.lastExport.status === "error" ? Theme.danger : Theme.textMuted)
+                            wrapMode: Text.WordWrap
+                        }
+                        // Ce que contient le paquet (jeu broutage : exemples
+                        // par étiquette et par sous-ensemble), en clair.
+                        AppLabel {
+                            objectName: "sessionExportNote"
+                            Layout.fillWidth: true
+                            visible: ProTools.lastExport.status === "success"
+                                && String(ProTools.lastExport.note || "").length > 0
+                                && !exportSuccessDialog.visible
+                            text: String(ProTools.lastExport.note || "")
+                            wrapMode: Text.WordWrap
+                        }
+                        // Ce qui manque : un seul endroit à la fois. La fenêtre de
+                        // fin le dit tant qu'elle est ouverte, puis la page.
+                        AppLabel {
+                            objectName: "sessionExportWarning"
+                            Layout.fillWidth: true
+                            visible: String(ProTools.lastExport.warning || "").length > 0
+                                && !exportSuccessDialog.visible
+                            text: String(ProTools.lastExport.warning || "")
+                            color: Theme.warn
+                            font.weight: Font.DemiBold
                             wrapMode: Text.WordWrap
                         }
                         RowLayout {
@@ -119,6 +274,9 @@ Item {
                                 color: Theme.textDim
                                 font.family: Theme.monoFamily
                                 font.pixelSize: Theme.fzXs
+                                // Une ligne, élidée au milieu : repliée, elle
+                                // passait sous le bouton « Ouvrir le dossier ».
+                                wrapMode: Text.NoWrap
                                 elide: Text.ElideMiddle
                             }
                             PrimaryButton {
@@ -151,11 +309,6 @@ Item {
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
                                 GhostButton {
-                                    text: qsTr("Retrouver la vidéo manquante…")
-                                    Layout.fillWidth: true
-                                    onClicked: ProTools.repointNextMissingMedia()
-                                }
-                                GhostButton {
                                     text: qsTr("Continuer avec les vidéos disponibles")
                                     Layout.fillWidth: true
                                     onClicked: ProTools.continueSessionExport()
@@ -176,7 +329,73 @@ Item {
                             anchors.fill: parent
                             anchors.margins: Theme.s3
                             spacing: Theme.s3
-                            AppLabel { text: qsTr("Version du dataset"); color: Theme.textMuted }
+                            AppLabel {
+                                text: qsTr("Découpage entraînement / validation / test (%)")
+                                color: Theme.textMuted
+                            }
+                            RowLayout {
+                                objectName: "splitRatiosRow"
+                                Layout.fillWidth: true
+                                spacing: Theme.s2
+                                Repeater {
+                                    model: [
+                                        { key: "trainPercent", label: qsTr("Entraînement") },
+                                        { key: "valPercent", label: qsTr("Validation") },
+                                        { key: "testPercent", label: qsTr("Test") }
+                                    ]
+                                    delegate: ColumnLayout {
+                                        required property var modelData
+                                        Layout.fillWidth: true
+                                        Layout.minimumWidth: 0
+                                        spacing: 2
+                                        AppLabel {
+                                            text: modelData.label
+                                            color: Theme.textDim
+                                            font.pixelSize: Theme.fzXs
+                                        }
+                                        AppSpinBox {
+                                            Layout.fillWidth: true
+                                            from: 1
+                                            to: 98
+                                            value: ProTools[modelData.key]
+                                            onValueModified: ProTools[modelData.key] = value
+                                        }
+                                    }
+                                }
+                            }
+                            AppLabel {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                text: qsTr("Graine fixe (42) : le même export redonne le même découpage. Une prise, une piste ou un bloc d'images voisines reste toujours d'un seul côté.")
+                                color: Theme.textDim
+                                font.pixelSize: Theme.fzXs
+                                wrapMode: Text.WordWrap
+                            }
+                            // Jeu broutage : densité des images de chaque exemple.
+                            RowLayout {
+                                objectName: "grazingDensityRow"
+                                Layout.fillWidth: true
+                                visible: ProTools.sessionExportFormat === "grazing"
+                                spacing: Theme.s2
+                                AppLabel {
+                                    Layout.fillWidth: true
+                                    Layout.minimumWidth: 0
+                                    text: qsTr("Jeu broutage : images par seconde")
+                                    color: Theme.textMuted
+                                    wrapMode: Text.WordWrap
+                                }
+                                AppSpinBox {
+                                    objectName: "grazingDensitySpin"
+                                    from: 1
+                                    to: 30
+                                    value: ProTools.grazingImagesPerSecond
+                                    onValueModified: ProTools.grazingImagesPerSecond = value
+                                }
+                                InfoDot {
+                                    text: qsTr("Images réparties sur toute la durée de chaque exemple, au moins huit par exemple : un broutage suivi de bout en bout pendant 2 min 47 s donne 167 images à 1 par seconde.")
+                                }
+                            }
+                            AppLabel { text: qsTr("Version du jeu d'images"); color: Theme.textMuted }
                             AppTextField {
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
@@ -187,211 +406,121 @@ Item {
                             AppLabel {
                                 Layout.fillWidth: true
                                 Layout.minimumWidth: 0
-                                text: qsTr("COCO contient automatiquement une vue « fish » et une vue par espèce. Les seuils sont adaptés à la session.")
+                                text: qsTr("Le jeu d'images contient automatiquement une vue « tous les poissons » et une vue par espèce. Les seuils sont adaptés à la session.")
                                 color: Theme.textDim
                                 font.pixelSize: Theme.fzXs
                                 wrapMode: Text.WordWrap
                             }
                         }
                     }
+                }
+            }
 
-                    SectionSurface {
-                        title: qsTr("Bilan de la session")
-                        iconName: "chart"
-                        GridLayout {
-                            id: sessionMetrics
-                            Layout.fillWidth: true
-                            columns: width >= 420 ? 3 : 2
-                            columnSpacing: Theme.s2
-                            rowSpacing: Theme.s2
-
-                            Repeater {
-                                model: [
-                                    { label: qsTr("Prises vidéo"), value: Sessions.selectedPairCount },
-                                    { label: qsTr("Poissons annotés"), value: Sessions.selectedObservationCount },
-                                    { label: qsTr("Mesures"), value: Sessions.selectedMeasurementCount },
-                                    { label: qsTr("MaxN"), value: Sessions.selectedMaxN },
-                                    { label: qsTr("Pistes"), value: Sessions.selectedTrackCount },
-                                    { label: qsTr("Événements"), value: Sessions.selectedEventCount }
-                                ]
-                                delegate: Rectangle {
-                                    Layout.fillWidth: true
-                                    Layout.minimumWidth: 0
-                                    implicitHeight: metric.implicitHeight + Theme.s2 * 2
-                                    radius: Theme.radiusSm
-                                    color: Theme.panel
-                                    border.color: Theme.border
-                                    RowLayout {
-                                        id: metric
-                                        anchors.fill: parent
-                                        anchors.leftMargin: Theme.s3
-                                        anchors.rightMargin: Theme.s3
-                                        spacing: Theme.s2
-                                        AppLabel {
-                                            Layout.fillWidth: true
-                                            text: modelData.label
-                                            color: Theme.textDim
-                                            font.pixelSize: Theme.fzXs
-                                            elide: Text.ElideRight
-                                        }
-                                        AppLabel { text: String(modelData.value); color: Theme.accentText; font.weight: Font.DemiBold; font.family: Theme.monoFamily }
-                                    }
-                                }
-                            }
-                        }
-
-                        ColumnLayout {
-                            Layout.fillWidth: true
-                            Layout.minimumWidth: 0
-                            visible: Sessions.selectedSpeciesSummary.length > 0
-                            spacing: Theme.s1
-                            AppLabel {
-                                text: qsTr("Espèces de la session")
-                                font.weight: Font.DemiBold
-                                color: Theme.textMuted
-                            }
-                            Repeater {
-                                model: Sessions.selectedSpeciesSummary
-                                delegate: RowLayout {
-                                    Layout.fillWidth: true
-                                    Layout.minimumWidth: 0
-                                    AppLabel {
-                                        Layout.fillWidth: true
-                                        Layout.minimumWidth: 0
-                                        text: modelData.name
-                                        font.italic: true
-                                        elide: Text.ElideRight
-                                    }
-                                    AppLabel {
-                                        text: qsTr("%1 poisson(s)").arg(modelData.count)
-                                        color: Theme.textDim
-                                        font.family: Theme.monoFamily
-                                        font.pixelSize: Theme.fzXs
-                                    }
-                                }
-                            }
-                        }
+                // Fondu du bord bas : la suite du bilan est dessous.
+                Rectangle {
+                    objectName: "dataExportMoreFade"
+                    anchors.left: parent.left
+                    anchors.right: parent.right
+                    anchors.bottom: parent.bottom
+                    height: Theme.s6
+                    visible: summaryArea.more
+                    gradient: Gradient {
+                        GradientStop { position: 0.0; color: Qt.rgba(Theme.elevated.r, Theme.elevated.g, Theme.elevated.b, 0) }
+                        GradientStop { position: 1.0; color: Theme.elevated }
                     }
                 }
             }
 
-            SectionSurface {
-                title: qsTr("Export")
-                iconName: "export"
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 0
-                    spacing: Theme.s2
-
-                    AppLabel {
-                        text: qsTr("Format d'export")
-                        font.weight: Font.DemiBold
-                        color: Theme.textMuted
-                    }
-                    AppComboBox {
-                        id: exportFormatSelector
-                        objectName: "sessionExportFormatSelector"
-                        Layout.fillWidth: true
-                        Layout.minimumWidth: 0
-                        model: root.exportFormats
-                        textRole: "label"
-                        currentIndex: root.formatIndex(ProTools.sessionExportFormat)
-                        enabled: !ProTools.busy
-                        onActivated: function(index) {
-                            ProTools.sessionExportFormat = root.exportFormats[index].id
-                        }
-                    }
-                    AppLabel {
-                        Layout.fillWidth: true
-                        Layout.minimumWidth: 0
-                        text: root.selectedFormat().description
-                        color: Theme.textDim
-                        font.pixelSize: Theme.fzXs
-                        wrapMode: Text.WordWrap
-                    }
-                    RowLayout {
-                        Layout.fillWidth: true
-                        Layout.minimumWidth: 0
-                        AppLabel {
-                            Layout.fillWidth: true
-                            Layout.minimumWidth: 0
-                            text: qsTr("Les images et vecteurs Fishial restent dans l'onglet Fishial.")
-                            color: Theme.textDim
-                            font.pixelSize: Theme.fzXs
-                            wrapMode: Text.WordWrap
-                        }
-                        GhostButton {
-                            objectName: "openFishialButton"
-                            text: qsTr("Ouvrir Fishial")
-                            small: true
-                            onClicked: Data.subTab = 1
-                        }
-                    }
-                }
-
-                ColumnLayout {
-                    Layout.fillWidth: true
-                    Layout.minimumWidth: 0
-                    spacing: Theme.s2
-
-                    PrimaryButton {
-                        objectName: "sessionExportButton"
-                        Layout.fillWidth: true
-                        text: root.exportButtonText()
-                        requires: root.hasSession
-                            && Sessions.selectedPairCount > 0
-                            && !(ProTools.sessionExportFormat === "tracking"
-                                && Sessions.selectedTrackCount <= 0)
-                            && !ProTools.busy
-                        disabledReason: root.exportDisabledReason
-                        tooltipText: root.selectedFormat().description
-                        onClicked: ProTools.exportSession(Sessions.selectedId)
-                    }
-
-                    GhostButton {
-                        objectName: "advancedExportSettingsButton"
-                        text: root.advancedOpen ? qsTr("Masquer les réglages") : qsTr("Réglages avancés")
-                        small: true
-                        Layout.alignment: Qt.AlignLeft
-                        onClicked: {
-                            root.advancedOpen = !root.advancedOpen
-                            if (root.advancedOpen) summaryScroll.contentItem.contentY = 0
-                        }
-                    }
-                }
-            }
         }
     }
 
+    // Confirmation d'export, centrée dans la fenêtre et contenue dedans : le
+    // chemin du dossier, très long, se replie au lieu d'élargir la fenêtre
+    // (elle débordait à droite de la page, bord coupé, recette du 27/10).
     Dialog {
         id: exportSuccessDialog
         objectName: "sessionExportSuccessDialog"
-        anchors.centerIn: parent
+        parent: Overlay.overlay
+        x: Math.round((parent ? parent.width - width : 0) / 2)
+        y: Math.round((parent ? parent.height - height : 0) / 2)
+        width: Theme.dialogWidth(560, parent ? parent.width : 0)
         modal: true
-        title: qsTr("Export terminé")
-        standardButtons: Dialog.Close
+        padding: Theme.s5
+        title: ProTools.lastExport.incomplete ? qsTr("Export incomplet") : qsTr("Export terminé")
 
-        ColumnLayout {
-            width: 460
+        background: Rectangle {
+            color: Theme.elevated
+            radius: Theme.radiusMd
+            border.color: Theme.border
+            border.width: 1
+        }
+
+        header: AppLabel {
+            text: exportSuccessDialog.title
+            leftPadding: Theme.s5
+            rightPadding: Theme.s5
+            topPadding: Theme.s5
+            font.pixelSize: Theme.fzXl
+            font.weight: Font.DemiBold
+        }
+
+        contentItem: ColumnLayout {
             spacing: Theme.s3
 
             AppLabel {
                 Layout.fillWidth: true
-                text: qsTr("La session a bien été exportée dans ce dossier :")
+                Layout.preferredWidth: 0
+                objectName: "sessionExportDialogLead"
+                text: ProTools.lastExport.incomplete
+                    ? qsTr("La session a été exportée en partie dans ce dossier :")
+                    : qsTr("La session a bien été exportée dans ce dossier :")
                 wrapMode: Text.WordWrap
             }
             AppLabel {
+                objectName: "sessionExportDirectoryLabel"
                 Layout.fillWidth: true
+                Layout.preferredWidth: 0
                 text: ProTools.lastExport.directory
                 color: Theme.textDim
                 font.family: Theme.monoFamily
                 font.pixelSize: Theme.fzXs
                 wrapMode: Text.WrapAnywhere
             }
-            PrimaryButton {
-                objectName: "sessionExportOpenFolderButton"
-                text: qsTr("Ouvrir le dossier")
-                onClicked: ProTools.openLastExportFolder()
+            // Ce que contient le paquet (jeu broutage), puis ce qui manque.
+            AppLabel {
+                objectName: "sessionExportDialogNote"
+                Layout.fillWidth: true
+                Layout.preferredWidth: 0
+                visible: String(ProTools.lastExport.note || "").length > 0
+                text: String(ProTools.lastExport.note || "")
+                wrapMode: Text.WordWrap
+            }
+            // Ce qui manque (sous-ensemble vide, images écartées ou non
+            // écrites, vidéo sans calibration) : sous le dossier concerné.
+            AppLabel {
+                objectName: "sessionExportDialogWarning"
+                Layout.fillWidth: true
+                Layout.preferredWidth: 0
+                visible: String(ProTools.lastExport.warning || "").length > 0
+                text: String(ProTools.lastExport.warning || "")
+                color: Theme.warn
+                wrapMode: Text.WordWrap
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                Layout.topMargin: Theme.s2
+                spacing: Theme.s2
+                PrimaryButton {
+                    objectName: "sessionExportOpenFolderButton"
+                    text: qsTr("Ouvrir le dossier")
+                    onClicked: ProTools.openLastExportFolder()
+                }
+                Item { Layout.fillWidth: true }
+                GhostButton {
+                    objectName: "sessionExportCloseButton"
+                    text: qsTr("Fermer")
+                    onClicked: exportSuccessDialog.close()
+                }
             }
         }
     }
@@ -414,5 +543,16 @@ Item {
         }
     }
 
-    Component.onCompleted: Sessions.refresh()
+    // Le bilan (groupes d'identification) se calcule hors du fil de
+    // l'interface, une fois l'onglet affiché ; il suit ensuite la session
+    // choisie et chaque poisson corrigé.
+    function wantReport() {
+        if (root.visible && typeof Sessions.refreshReport === "function")
+            Sessions.refreshReport()
+    }
+    onVisibleChanged: root.wantReport()
+    // La liste des sessions est relue par l'entrée dans la page, une fois
+    // celle-ci affichée (`AppController._reload_page`) : la relire ici en
+    // plus retenait le clic sur l'onglet (150 à 290 ms, 17/12/2026).
+    Component.onCompleted: root.wantReport()
 }

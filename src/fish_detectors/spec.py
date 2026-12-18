@@ -96,6 +96,13 @@ class DetectorSpec:
                 candidate = Path(rel) if os.path.isabs(rel) else base / rel
                 if candidate.exists():
                     return candidate
+            # Un dossier de modèles partagé (AQUAMEASURE_MODELS_DIR) range les
+            # poids livrés à plat, sans le chemin du dépôt : sans ce repli, le
+            # petit détecteur n'était jamais trouvé hors du dépôt principal.
+            if not os.path.isabs(rel):
+                candidate = models_dir / Path(rel).name
+                if candidate.exists():
+                    return candidate
         if self.filename:
             candidate = models_dir / self.filename
             if candidate.exists():

@@ -3,71 +3,47 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import AquaMeasure
 
-Rectangle {
+// Comptage des poissons visibles sur l'image, logé dans la barre du registre :
+// « Visibles sur l'image − n + Valider ». Le plus grand comptage validé est le
+// maximum de la session (MaxN) : la bulle du bouton le donne.
+Item {
     id: root
-    readonly property bool compact: width < 840
+    // Lu par l'ancienne bande sous les vidéos (MeasurePage), sans effet ici.
+    property bool forceCompact: false
+    // Le libellé cède sa place quand la barre du registre est étroite : le
+    // nombre et le bouton restent, la bulle du nombre dit ce qu'il compte.
+    property bool labelShown: true
+    readonly property real labelWidth: countLabel.implicitWidth + row.spacing
 
     // Cette image porte-t-elle le MaxN de la session ?
     readonly property bool isSessionMax: Data.frameCountValidated
         && Data.sessionMaxVisibleFish >= 0
         && Data.frameManualCount === Data.sessionMaxVisibleFish
+    readonly property string sessionMaxText: Data.sessionMaxVisibleFish >= 0
+        ? qsTr("Maximum de la session : %1.").arg(Data.sessionMaxVisibleFish)
+        : qsTr("Aucun comptage validé dans cette session.")
 
-    implicitHeight: 52
-    radius: Theme.radiusMd
-    color: Theme.surface
-    border.color: Data.frameCountValidated ? Theme.ok : Theme.border
+    implicitHeight: Theme.controlH
+    // Largeurs dites sans dépendre de `labelShown` : la barre du registre
+    // s'en sert pour décider si le libellé tient.
+    readonly property real controlsWidth: countSpin.minReadableWidth + row.spacing + Theme.buttonMinWidth
+    readonly property real fullWidth: root.labelWidth + root.controlsWidth
+    implicitWidth: (root.labelShown ? root.labelWidth : 0) + root.controlsWidth
 
     RowLayout {
         id: row
         anchors.fill: parent
-        anchors.margins: root.compact ? Theme.s2 : Theme.s3
-        spacing: root.compact ? Theme.s1 : Theme.s3
+        spacing: Theme.s2
 
         AppLabel {
-            Layout.fillWidth: root.compact
-            Layout.minimumWidth: 0
-            text: root.compact ? qsTr("Poissons visibles") : qsTr("Poissons visibles (image %1)").arg(Data.currentFrameIndex)
-            font.pixelSize: root.compact ? Theme.fzXs : Theme.fzMd
-            elide: Text.ElideRight
-            font.weight: Font.DemiBold
-        }
-
-        InfoDot {
-            diameter: 14
-            text: qsTr("Valider un MaxN, image par image : 1) placez-vous sur l'image voulue ; 2) « IA » indique ce que la détection a trouvé - corrigez le nombre à côté si elle s'est trompée ; 3) cliquez « Valider comptage ». Le MaxN de la session est simplement le plus grand comptage validé : il n'y a pas de bouton « MaxN », il se met à jour tout seul à chaque validation. C'est l'indicateur d'abondance qui évite de compter deux fois le même poisson.")
-        }
-
-        Item { Layout.fillWidth: true }
-
-        // Le lien entre << valider le comptage d'une image >> et le MaxN de la
-        // session n'apparaissait nulle part a l'ecran : on ne savait pas ou
-        // atterrissait la validation.
-        AppLabel {
-            text: (root.compact ? qsTr("MaxN %1") : qsTr("MaxN session %1"))
-                .arg(Data.sessionMaxVisibleFish >= 0 ? Data.sessionMaxVisibleFish : "—")
+            id: countLabel
+            objectName: "frameCountLabel"
+            visible: root.labelShown
+            text: qsTr("Visibles sur l'image")
             font.pixelSize: Theme.fzSm
-            font.family: Theme.monoFamily
-            font.weight: Font.DemiBold
-            color: root.isSessionMax ? Theme.ok : Theme.textMuted
-            ToolTip.visible: maxNHover.hovered
-            ToolTip.text: root.isSessionMax
-                ? qsTr("Cette image porte le MaxN de la session.")
-                : qsTr("Plus grand comptage validé de la session, toutes images confondues.")
-            HoverHandler { id: maxNHover }
-        }
-
-        Rectangle {
-            Layout.preferredWidth: 1
-            Layout.preferredHeight: 20
-            Layout.alignment: Qt.AlignVCenter
-            color: Theme.border
-        }
-
-        AppLabel {
-            text: qsTr("IA %1").arg(Data.frameAiCount)
+            font.weight: Font.Normal
             color: Theme.textMuted
-            font.pixelSize: Theme.fzSm
-            font.family: Theme.monoFamily
+            wrapMode: Text.NoWrap
         }
 
         AppSpinBox {
@@ -76,14 +52,20 @@ Rectangle {
             from: 0
             to: 999
             value: Data.frameManualCount
-            // 88 px n'affichait qu'un chiffre sur trois entre les boutons.
-            width: Math.max(132, implicitWidth)
+            Layout.preferredWidth: minReadableWidth
+            Layout.preferredHeight: Theme.controlH
             onValueModified: Data.frameManualCount = value
+            ToolTip.visible: hovered && !activeFocus
+            ToolTip.delay: 500
+            ToolTip.text: qsTr("Poissons visibles ensemble sur l'image %1. La détection en trouve %2.")
+                .arg(Data.currentFrameIndex).arg(Data.frameAiCount)
         }
 
-        PrimaryButton {
+        // Largeur fixe : « Valider » puis « ✓ Validé » sans rien déplacer.
+        GhostButton {
             objectName: "validateFrameCountButton"
-            text: qsTr("Valider comptage")
+            text: Data.frameCountValidated ? qsTr("✓ Validé") : qsTr("Valider")
+            Layout.preferredWidth: Theme.buttonMinWidth
             requires: Data.dbAvailable && Data.mediaId.length > 0
                 && Data.frameCountCurrent
             disabledReason: !Data.dbAvailable
@@ -91,22 +73,11 @@ Rectangle {
                 : Data.mediaId.length === 0
                     ? qsTr("Enregistrez d'abord la session : panneau de gauche → « Enregistrer session ».")
                     : qsTr("Saisissez le nombre de poissons visibles dans le champ ci-contre (ou lancez la détection IA), puis validez.")
-            tooltipText: qsTr("Enregistre le nombre de poissons visibles sur cette image. Le MaxN de la session suit le plus grand comptage validé.")
+            tooltipText: (root.isSessionMax
+                    ? qsTr("Cette image porte le plus grand comptage validé de la session (MaxN).")
+                    : qsTr("Enregistre le nombre de poissons visibles sur cette image. Le plus grand comptage validé est le maximum de la session (MaxN)."))
+                + " " + root.sessionMaxText
             onClicked: Data.validateFrameCount(countSpin.value)
-        }
-
-        Rectangle {
-            width: 10
-            height: 10
-            radius: 5
-            color: Data.frameCountValidated ? Theme.ok : Theme.border
-            ToolTip.visible: validHover.hovered
-            ToolTip.text: Data.frameCountValidated
-                ? (root.isSessionMax
-                    ? qsTr("Comptage validé - c'est le MaxN de la session")
-                    : qsTr("Comptage validé pour cette image"))
-                : qsTr("Comptage non validé - cette image ne compte pas dans le MaxN")
-            HoverHandler { id: validHover }
         }
     }
 

@@ -169,13 +169,15 @@ Item {
                     color: modelData.color || Theme.markPin
                 }
 
-                Text {
+                EventSymbol {
                     anchors.horizontalCenter: parent.horizontalCenter
                     anchors.bottom: parent.top
-                    anchors.bottomMargin: -4
-                    text: modelData.symbol || "●"
-                    font.pixelSize: 10
-                    color: modelData.color || Theme.markPin
+                    anchors.bottomMargin: -6
+                    width: 12
+                    height: 12
+                    icon: modelData.icon || ""
+                    symbol: modelData.symbol || ""
+                    tint: modelData.color || Theme.markPin
                 }
 
                 MouseArea {

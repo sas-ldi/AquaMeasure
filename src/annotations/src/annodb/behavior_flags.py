@@ -7,6 +7,7 @@ from typing import Any, Dict, Iterable, List
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
+from .event_types import icon_of
 from .models import EventType, SpatialAnnotation, SpatialBehaviorFlag
 
 
@@ -28,6 +29,7 @@ def list_flags(
             "key": flag.event_type,
             "label": event_type.label,
             "symbol": event_type.symbol or "●",
+            "icon": icon_of(event_type),
             "color": event_type.color or "#f59e0b",
             "scope": event_type.scope,
             "author": flag.author or "",

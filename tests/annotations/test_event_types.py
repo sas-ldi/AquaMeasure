@@ -39,6 +39,82 @@ class SeedEventTypesTest(TempDbCase):
             self.assertTrue(bite.is_active)
             self.assertEqual(event_types.ensure_builtin_types(db), 0)
 
+    def test_bouchee_et_broutage_ont_chacun_leur_couleur(self):
+        """Juge final du 07/12/2026 : bouchée et broutage, même orange dans la
+        fiche, la frise, le registre et le bilan. Par défaut : orange la
+        bouchée, vert le broutage ; une base d'avant (les deux à l'orange
+        livré) est reprise ; une couleur choisie ne change jamais."""
+        init_db(self.db_path, seed=False)
+        with session_scope(self.db_path) as db:
+            bite = event_types.get_by_key(db, "bite")
+            grazing = event_types.get_by_key(db, "grazing")
+            self.assertEqual(bite.color, event_types.BITE_COLOR)
+            self.assertEqual(grazing.color, event_types.GRAZING_COLOR)
+            self.assertNotEqual(bite.color.lower(), grazing.color.lower())
+            self.assertIn(grazing.color, event_types.PALETTE)
+            # Base d'avant : les deux intégrés à l'orange livré.
+            grazing.color = event_types.LEGACY_BUILTIN_COLOR
+            bite.color = event_types.LEGACY_BUILTIN_COLOR
+            db.flush()
+            self.assertEqual(event_types.ensure_builtin_types(db), 1)
+            self.assertEqual(grazing.color, event_types.GRAZING_COLOR)
+            self.assertEqual(bite.color, event_types.LEGACY_BUILTIN_COLOR)
+            self.assertEqual(event_types.ensure_builtin_types(db), 0, "une seule fois")
+            # Couleur choisie (ici l'orange pour le broutage, le rose pour
+            # la bouchée) : rien ne bouge.
+            grazing.color = event_types.LEGACY_BUILTIN_COLOR
+            bite.color = "#fb7185"
+            db.flush()
+            self.assertEqual(event_types.ensure_builtin_types(db), 0)
+            self.assertEqual(grazing.color, event_types.LEGACY_BUILTIN_COLOR)
+            self.assertEqual(bite.color, "#fb7185")
+
+    def test_seed_deux_fois_de_suite_et_depuis_deux_sessions_concurrentes(self):
+        """Suite complète du 29/11 : UNIQUE constraint failed: event_types.key.
+
+        Le fil de l'interface et un worker semaient le catalogue en même
+        temps : la seconde session, qui n'avait pas encore vu les lignes de
+        la première, les réécrivait à son autoflush.
+        """
+        from sqlalchemy import delete, func, select
+
+        init_db(self.db_path, seed=False)
+        with session_scope(self.db_path) as db:
+            db.execute(delete(EventType))
+        with session_scope(self.db_path) as db:
+            first = event_types.ensure_builtin_types(db)
+            self.assertGreater(first, 0)
+            self.assertEqual(event_types.ensure_builtin_types(db), 0, "deux fois de suite")
+        with session_scope(self.db_path) as db:
+            db.execute(delete(EventType))
+        writer = connection.get_session(self.db_path)
+        outcome: dict = {}
+
+        def other_thread():
+            try:
+                with session_scope(self.db_path) as db:
+                    outcome["created"] = event_types.ensure_builtin_types(db)
+            except Exception as exc:  # noqa: BLE001 - rapporté au test
+                outcome["error"] = exc
+
+        try:
+            self.assertEqual(event_types.ensure_builtin_types(writer), first)
+            worker = threading.Thread(target=other_thread)
+            worker.start()
+            worker.join(0.5)              # l'autre session attend le verrou
+            writer.commit()
+            worker.join(30)
+        finally:
+            writer.close()
+        self.assertNotIn("error", outcome, outcome.get("error"))
+        self.assertEqual(outcome["created"], 0)
+        with session_scope(self.db_path) as db:
+            keys = db.execute(
+                select(EventType.key, func.count()).group_by(EventType.key)
+            ).all()
+        self.assertEqual(len(keys), first)
+        self.assertTrue(all(count == 1 for _key, count in keys))
+
     def test_ancienne_bouchee_intervalle_conservee(self):
         init_db(self.db_path, seed=False)
         with session_scope(self.db_path) as db:

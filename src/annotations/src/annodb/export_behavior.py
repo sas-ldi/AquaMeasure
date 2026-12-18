@@ -1,7 +1,8 @@
 """Comportement : CSV type AVA (spatio-temporel) et JSONL d'intervalles.
 
-Deux vues du **même** contenu - `temporal_events`, l'intervalle sur piste, seule
-forme réellement éditée par l'opérateur :
+Deux vues du **même** contenu - les événements de `temporal_events` (sur une
+piste), de `fish_events` (posés sur un poisson sans piste) et les anciens
+drapeaux de fiche, lus par `collect_events` (champ `origin`) :
 
 - `events.csv` + `actions.csv` - vue **apprentissage** : « cette boîte, cet
   individu, cette action, cet instant ». C'est ce que demande un modèle de
@@ -42,6 +43,7 @@ from . import frame_ref as fref
 from . import sessions as sessions_mod
 from .event_types import list_event_types
 from .export_media import ExportExclusions
+from .identification import identification_state
 from .models import MediaAsset, TaxonNode, TemporalEvent, Track, TrackSample
 
 log = logging.getLogger(__name__)
@@ -64,6 +66,22 @@ DEFAULT_AVA_HZ = 1.0
 DEFAULT_AVA_MAX_GAP_S = 1.0
 
 SOURCE_MANUAL = "manual"
+
+# Provenance d'un événement exporté (champ `origin`) : la table où il est
+# écrit. `collect_events` lit les trois, par la lecture unique de
+# `fish_events.events_for_media` pour les deux dernières.
+ORIGIN_TRACK = "temporal_events"
+ORIGIN_FISH = "fish_events"
+ORIGIN_FLAG = "spatial_behavior_flags"
+EVENT_SOURCE_TABLES = (ORIGIN_TRACK, ORIGIN_FISH, ORIGIN_FLAG)
+# Ce que disent les rapports d'export : les tables réellement lues.
+EVENT_SOURCE_TABLE_TEXT = " + ".join(EVENT_SOURCE_TABLES)
+# Valeur de `splits.json` > `unit` d'un export comportement. Nom historique
+# (août 2026, quand seule `temporal_events` était lue), gardé tel quel pour
+# les scripts qui le lisent : l'unité réellement répartie est l'événement
+# daté, quelle que soit sa table (`EVENT_SOURCE_TABLES`), et un groupe
+# entier (vidéo, session ou site) va d'un seul côté. Le LISEZ-MOI le dit.
+SPLIT_UNIT = ORIGIN_TRACK
 
 REASON_EVENT_NON_MANUEL = "evenement_non_manuel"
 REASON_EVENT_PISTE_INTROUVABLE = "evenement_sans_piste_connue"
@@ -253,12 +271,122 @@ def collect_events(
             "taxon_node_id": track.taxon_node_id,
             "taxon": taxon.scientific_name if taxon is not None else None,
             "taxon_rank": taxon.rank if taxon is not None else None,
+            "identification_state": identification_state(track),
             "source": event.source,
             "author": event.author,
             "confidence": event.confidence,
             "created_at": event.created_at.isoformat() if event.created_at else None,
+            "annotation_id": None,
+            "origin": ORIGIN_TRACK,
         })
+    rows.extend(_fish_level_events(
+        session, media_by_id, taxa,
+        wanted_media=wanted_media, project_ids=project_ids, exclusions=exclusions,
+    ))
     return rows, media_by_id, tracks_by_id
+
+
+def _fish_level_events(
+    session: Session,
+    media_by_id: Dict[str, MediaAsset],
+    taxa: Dict[str, TaxonNode],
+    *,
+    wanted_media: Set[str],
+    project_ids: Optional[Sequence[str]],
+    exclusions: Optional[ExportExclusions] = None,
+) -> List[Dict[str, Any]]:
+    """Événements posés sur un poisson sans piste, et anciens drapeaux.
+
+    Lus par la même fonction que la fiche, la frise, le registre et le bilan
+    (`fish_events.events_for_media`) : un instant posé sans suivi sort ici,
+    daté, avec son poisson (`annotation_id`). `track_id` vaut None ; la piste
+    que porte éventuellement le poisson est dans `fish_track_id`.
+
+    C'est la **seule** source des événements de fiche dans les exports : son
+    identifiant (`flag:<poisson>:<type>` pour un ancien drapeau) est celui de
+    la fiche et de la frise. Chaque ligne porte aussi le cadre du poisson
+    (`fish_bbox`, pixels de l'image de référence) et sa mesure.
+    """
+    from .fish_events import KIND_FISH, KIND_TRACK, events_for_media
+    from .identification import is_authoritative_identification
+    from .models import SpatialAnnotation
+
+    media_ids = [
+        media.id for media in media_by_id.values()
+        if (not wanted_media or media.id in wanted_media)
+        and (not project_ids or media.project_id in project_ids)
+    ]
+    out: List[Dict[str, Any]] = []
+    for event in events_for_media(session, media_ids):
+        if event["kind"] == KIND_TRACK:
+            continue
+        if event["frame_start"] is None:
+            # Même règle que pour une piste : un événement qu'on ne sait pas
+            # placer est écarté avec sa raison, jamais en silence.
+            if exclusions is not None:
+                exclusions.add(
+                    event["id"], REASON_EVENT_OFFSET, media_id=event["media_id"],
+                    detail="sync_frames.npy absent - offset timeline inconnu",
+                )
+            continue
+        media = media_by_id.get(event["media_id"])
+        ann = session.get(SpatialAnnotation, event["annotation_id"]) if event["annotation_id"] else None
+        if media is None or ann is None:
+            continue
+        capture = sessions_mod.find_session_for_media(session, media.id)
+        taxon_id = ann.taxon_node_id if is_authoritative_identification(ann) else None
+        taxon = taxa.get(taxon_id) if taxon_id else None
+        start, end = int(event["frame_start"]), int(event["frame_end"])
+        fps = float(media.fps) if media.fps else None
+        frames = end - start + 1
+        out.append({
+            "event_id": event["id"],
+            "event_type": event["key"],
+            "track_id": None,
+            "external_track_id": None,
+            "media_id": media.id,
+            "media_name": Path(media.rel_path).name if media.rel_path else None,
+            "session_id": capture.id if capture is not None else None,
+            "session_name": capture.name if capture is not None else None,
+            "frame_start": start,
+            "frame_end": end,
+            "frame_ref_source": event["frame_ref_source"],
+            "duration_frames": frames,
+            "duration_s": round(frames / fps, 4) if fps else None,
+            "fps": fps,
+            "width": int(media.width) if media.width else None,
+            "height": int(media.height) if media.height else None,
+            "taxon_node_id": taxon_id,
+            "taxon": taxon.scientific_name if taxon is not None else None,
+            "taxon_rank": taxon.rank if taxon is not None else None,
+            "identification_state": identification_state(ann),
+            "source": event["source"],
+            "author": event["author"] or None,
+            "confidence": None,
+            "created_at": event["created_at"] or None,
+            "annotation_id": ann.id,
+            "origin": ORIGIN_FISH if event["kind"] == KIND_FISH else ORIGIN_FLAG,
+            "fish_track_id": ann.track_id or None,
+            "fish_bbox": _fish_bbox_pixels(ann, media),
+            "measurement_mm": ann.measurement_mm,
+        })
+    return out
+
+
+def _fish_bbox_pixels(ann: Any, media: MediaAsset) -> Optional[List[float]]:
+    """Cadre du poisson `[x, y, w, h]` en pixels de l'image de référence."""
+    from .spatial import bbox_from_geometry, parse_geometry
+
+    width = int(media.width or 0)
+    height = int(media.height or 0)
+    if not width or not height:
+        return None
+    try:
+        cx, cy, bw, bh = bbox_from_geometry(parse_geometry(ann), width, height)
+    except Exception:  # noqa: BLE001 - cadre illisible : l'événement reste
+        return None
+    return [round((cx - bw / 2) * width, 2), round((cy - bh / 2) * height, 2),
+            round(bw * width, 2), round(bh * height, 2)]
 
 
 def build_ava_rows(
@@ -431,7 +559,8 @@ def events_metrics(events: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
         row["events"] += 1
         row["total_duration_s"] += float(event["duration_s"] or 0.0)
         row["media"].add(media_id)
-        row["tracks"].add(event["track_id"])
+        if event["track_id"]:
+            row["tracks"].add(event["track_id"])
 
     minutes = sum(per_media_minutes.values())
     out: Dict[str, Any] = {}
@@ -493,6 +622,10 @@ def write_events_jsonl(
                 "taxon": event["taxon"],
                 "taxon_rank": event["taxon_rank"],
                 "taxon_node_id": event["taxon_node_id"],
+                "identification_state": event.get("identification_state"),
+                # Poisson porteur d'un événement posé sans piste.
+                "annotation_id": event.get("annotation_id"),
+                "origin": event.get("origin", ORIGIN_TRACK),
                 "source": event["source"],
                 "author": event["author"],
                 "confidence": event["confidence"],

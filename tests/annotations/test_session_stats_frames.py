@@ -311,9 +311,12 @@ class IdentificationAuthorityStatsTest(TempDbCase):
                     self.assertEqual(stats["species_count"], 0)
                     self.assertEqual(stats["max_per_species"], [])
                     self.assertEqual(len(timeline), 1 if with_sample else 2)
+                    # Règle du 29/11 : rang non déterminé = cellule vide,
+                    # jamais « NA » ; l'état lisible dit « à identifier ».
                     self.assertTrue(all(
                         [row[rank] for rank in ("family", "genus", "species")]
-                        == ["NA", "NA", "NA"]
+                        == ["", "", ""]
+                        and row["identification_state"] == "à identifier"
                         for row in timeline
                     ))
 

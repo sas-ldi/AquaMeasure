@@ -194,6 +194,7 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
             label       TEXT NOT NULL,
             color       TEXT NOT NULL DEFAULT '#f59e0b',
             symbol      TEXT NOT NULL DEFAULT '●',
+            icon        TEXT,
             shortcut    TEXT,
             scope       TEXT NOT NULL DEFAULT 'interval',
             description TEXT,
@@ -204,6 +205,12 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
         )
         """
     )
+    # Pictogramme choisi par type (lot icônes) : colonne ajoutée vide, les
+    # types existants gardent leur ligne et prennent le pictogramme par défaut.
+    type_cols = {row[1] for row in conn.execute("PRAGMA table_info(event_types)")}
+    if "icon" not in type_cols:
+        conn.execute("ALTER TABLE event_types ADD COLUMN icon TEXT")
+
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_temporal_events_type "
         "ON temporal_events(event_type)"
@@ -233,7 +240,14 @@ def _migrate_schema(conn: sqlite3.Connection) -> None:
     _migrate_annotators(conn)
     _migrate_provenance(conn)
     _migrate_media_sha_cache(conn)
+    _migrate_media_quick_fingerprint(conn)
     _migrate_media_session_unicity(conn)
+    _migrate_session_media_folders(conn)
+    _migrate_session_calibrations(conn)
+    _migrate_session_exports(conn)
+    _migrate_measurement_points(conn)
+    _migrate_pair_sync_delta(conn)
+    _migrate_pair_names(conn)
 
 
 def _migrate_taxon_reference_unicity(conn: sqlite3.Connection) -> None:
@@ -429,6 +443,78 @@ def _migrate_media_sha_cache(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE media_assets ADD COLUMN sha256_mtime REAL")
 
 
+def _migrate_media_quick_fingerprint(conn: sqlite3.Connection) -> None:
+    """Empreinte rapide des vidéos (D15) : identité comparée à l'ouverture.
+
+    Colonnes vides pour les médias existants : l'empreinte est calculée au
+    premier accès (`projects.verify_media_file`), jamais en masse au
+    démarrage.
+    """
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(media_assets)")}
+    if not cols:
+        return
+    for name, kind in (("quick_sha256", "TEXT"), ("quick_size", "INTEGER"), ("quick_mtime", "REAL")):
+        if name not in cols:
+            conn.execute(f"ALTER TABLE media_assets ADD COLUMN {name} {kind}")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS ix_media_assets_quick_sha256 "
+        "ON media_assets(quick_sha256)"
+    )
+
+
+def _migrate_session_media_folders(conn: sqlite3.Connection) -> None:
+    """Table `session_media_folders` : le dossier des vidéos de chaque session.
+
+    Table neuve, sans reprise de données : le dossier est déduit des chemins
+    des prises au premier ajout ou à la première réparation (`relink.py`).
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS session_media_folders (
+            session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+            folder     TEXT NOT NULL,
+            updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        )
+        """
+    )
+
+
+def _migrate_session_calibrations(conn: sqlite3.Connection) -> None:
+    """Table `session_calibrations` (D17) : calibrations 2, 3... d'une session.
+
+    Table neuve, sans reprise : une session existante garde sa seule
+    calibration, la « Calibration 1 ».
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS session_calibrations (
+            id             TEXT PRIMARY KEY,
+            session_id     TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+            number         INTEGER NOT NULL,
+            calibration_id TEXT REFERENCES calibrations(id),
+            created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE (session_id, number)
+        )
+        """
+    )
+
+
+def _migrate_session_exports(conn: sqlite3.Connection) -> None:
+    """Table `session_exports` : moment du dernier passage à « Exportée ».
+
+    Table neuve, sans reprise : une session déjà exportée se compare à sa
+    date de modification (`sessions.updated_at`, posée par l'export).
+    """
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS session_exports (
+            session_id  TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+            exported_at TEXT NOT NULL
+        )
+        """
+    )
+
+
 def _migrate_media_session_unicity(conn: sqlite3.Connection) -> None:
     """Un même média n'appartient qu'à **une seule** session (décision superviseur).
 
@@ -509,6 +595,43 @@ def _migrate_provenance(conn: sqlite3.Connection) -> None:
             "UPDATE spatial_annotations SET updated_at = created_at "
             "WHERE updated_at IS NULL"
         )
+
+
+def _migrate_measurement_points(conn: sqlite3.Connection) -> None:
+    """Points A et B de chaque mesure (`annodb.measurement_points`).
+
+    Migration douce : la colonne s'ajoute, vide. Les mesures d'avant restent
+    sans points, et leur lecture le dit (`stored_points` : `not_stored`) ;
+    rien n'est inventé pour elles.
+    """
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(spatial_annotations)")}
+    if cols and "measurement_points_json" not in cols:
+        conn.execute("ALTER TABLE spatial_annotations ADD COLUMN measurement_points_json TEXT")
+
+
+def _migrate_pair_sync_delta(conn: sqlite3.Connection) -> None:
+    """Décalage de synchro de chaque prise (droite moins gauche).
+
+    Migration douce : la colonne s'ajoute, vide. `frame_offset` (début de la
+    timeline) ne permet pas de le retrouver : les prises d'avant le gardent
+    vide jusqu'à leur prochaine synchro.
+    """
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(session_media_pairs)")}
+    if cols and "sync_delta" not in cols:
+        conn.execute("ALTER TABLE session_media_pairs ADD COLUMN sync_delta INTEGER")
+
+
+def _migrate_pair_names(conn: sqlite3.Connection) -> None:
+    """Nom libre d'une prise et heure de début de sa vidéo.
+
+    Migration douce : les deux colonnes s'ajoutent, vides. Une prise sans
+    nom garde « Prise N » ; l'heure se remplit à la première lecture de la
+    vidéo.
+    """
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(session_media_pairs)")}
+    for name, kind in (("name", "TEXT"), ("started_at", "TEXT")):
+        if cols and name not in cols:
+            conn.execute(f"ALTER TABLE session_media_pairs ADD COLUMN {name} {kind}")
 
 
 def _backfill_identification_status(conn: sqlite3.Connection) -> None:

@@ -11,12 +11,24 @@ from sqlalchemy.orm import Session
 from .models import (
     GENERIC_TAXON_ID,
     STATUS_IDENTIFIED,
+    STATUS_UNIDENTIFIABLE,
     SpatialAnnotation,
     Track,
 )
 
 
 LEGACY_IDENTIFIED_SOURCES = ("validated", "manual", "cvat")
+
+# État d'identification lisible, écrit dans chaque export (colonne
+# `identification_state`). Règle décidée le 29/11 : un poisson enregistré sans
+# espèce est « à identifier » (plus tard) ; « non identifiable » est un choix
+# explicite (NA posé sur la fiche, ou statut `unidentifiable`). Dans les deux
+# cas la cellule d'espèce reste vide : c'est cette colonne qui les distingue.
+STATE_IDENTIFIED = "identifié"
+STATE_TO_IDENTIFY = "à identifier"
+STATE_UNIDENTIFIABLE = "non identifiable"
+IDENTIFICATION_STATES = (STATE_IDENTIFIED, STATE_TO_IDENTIFY, STATE_UNIDENTIFIABLE)
+NA_FLAG_FIELDS = ("family_is_na", "genus_is_na", "species_is_na")
 
 
 def is_authoritative_identification(value: Any) -> bool:
@@ -32,6 +44,28 @@ def is_authoritative_identification(value: Any) -> bool:
     if status is not None:
         return status == STATUS_IDENTIFIED
     return getattr(value, "source", None) in LEGACY_IDENTIFIED_SOURCES
+
+
+def identification_state(
+    value: Any = None, *, authoritative: bool | None = None,
+) -> str:
+    """« identifié », « à identifier » ou « non identifiable » (voir plus haut).
+
+    `value` est une observation ou une piste ; `authoritative` remplace le
+    calcul quand l'appelant l'a déjà fait (piste résolue par ses fiches).
+    Un NA explicite sur un rang, sans identification retenue, rend le poisson
+    non identifiable ; un NA de rang fin sous une famille retenue reste
+    « identifié » (les colonnes de rang disent jusqu'où).
+    """
+    if authoritative is None:
+        authoritative = is_authoritative_identification(value)
+    if authoritative:
+        return STATE_IDENTIFIED
+    if getattr(value, "identification_status", None) == STATUS_UNIDENTIFIABLE:
+        return STATE_UNIDENTIFIABLE
+    if any(getattr(value, name, None) is True for name in NA_FLAG_FIELDS):
+        return STATE_UNIDENTIFIABLE
+    return STATE_TO_IDENTIFY
 
 
 def authoritative_identification_clause(model: Any):

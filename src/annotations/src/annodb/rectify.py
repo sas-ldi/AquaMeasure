@@ -126,6 +126,18 @@ def _sha256_of_files(directory: Path) -> tuple[str, Dict[str, str]]:
     return whole.hexdigest(), per_file
 
 
+def calibration_sha256_of(directory: Path) -> str:
+    """Empreinte du jeu de calibration d'un dossier (la même que celle des
+    exports et de la table `calibrations`), vide s'il est incomplet."""
+    directory = Path(directory)
+    if not profile_complete(directory):
+        return ""
+    try:
+        return _sha256_of_files(directory)[0]
+    except OSError:
+        return ""
+
+
 @dataclass
 class CalibrationProfile:
     """Profil de calibration chargé depuis le disque."""
@@ -270,6 +282,10 @@ class LeftRectifier:
     def image_sizes(self) -> list[Tuple[int, int]]:
         return sorted(self._sizes)
 
+    def matrices(self) -> Dict[str, Any]:
+        """Matrices de la calibration (mtx1, dist1, mtx2, dist2, R, T)."""
+        return self._calib.matrices()
+
     def __call__(self, bgr):
         import cv2
 
@@ -305,6 +321,121 @@ def load_left_rectifier(
     except ImportError:
         return None
     return LeftRectifier(calib)
+
+
+# Rangement par session de l'application (interface,
+# `session_context.py`) : mêmes noms, vérifiés par un test.
+SESSIONS_DIRNAME = "sessions"
+SESSION_CALIBRATION_DIRNAME = "calibration"
+CALIBRATION_ARCHIVE_DIRNAME = "calibrations"
+LEGACY_BACKUP_PREFIX = "_etabli-avant-sessions-"
+WORKBENCH_CONTEXT_FILE = "active_context.json"
+
+
+def stored_calibration_dirs(base: Optional[Path] = None) -> list[Path]:
+    """Calibrations rangées par session (`camera_parameters/sessions/...`).
+
+    Depuis l'établi par contexte, `camera_parameters/` ne porte que la
+    calibration de la session active ; celles des autres sessions dorment dans
+    `sessions/<id>/calibration/`, les calibrations remplacées d'une session
+    dans `sessions/<id>/calibrations/<sha12>/` (et
+    `sessions/_etabli-avant-sessions-*` pour l'établi d'avant la migration).
+    """
+    root = camera_params_dir(base)
+    if root is None:
+        return []
+    sessions_root = root / SESSIONS_DIRNAME
+    if not sessions_root.is_dir():
+        return []
+    out: list[Path] = []
+    for item in sorted(sessions_root.iterdir()):
+        if not item.is_dir():
+            continue
+        if item.name.startswith(LEGACY_BACKUP_PREFIX):
+            cands = [item]
+        else:
+            archives = item / CALIBRATION_ARCHIVE_DIRNAME
+            cands = [item / SESSION_CALIBRATION_DIRNAME] + (
+                sorted(p for p in archives.iterdir() if p.is_dir()) if archives.is_dir() else []
+            )
+        out.extend(cand for cand in cands if profile_complete(cand))
+    return out
+
+
+def workbench_owner_session(base: Optional[Path] = None) -> Optional[str]:
+    """Session propriétaire de l'établi (`active_context.json`), ou None.
+
+    None = pas de fichier : établi d'avant les sessions (ou aucun).
+    """
+    import json
+
+    root = camera_params_dir(base)
+    path = root / WORKBENCH_CONTEXT_FILE if root is not None else None
+    if path is None or not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    owner = str(data.get("session_id") or "") if isinstance(data, dict) else ""
+    return owner or None
+
+
+def has_workbench_context(base: Optional[Path] = None) -> bool:
+    root = camera_params_dir(base)
+    return root is not None and (root / WORKBENCH_CONTEXT_FILE).is_file()
+
+
+def load_session_left_rectifier(
+    session_id: str,
+    base: Optional[Path] = None,
+    profile_name: Optional[str] = None,
+) -> Optional[LeftRectifier]:
+    """Rectifieur de la calibration rangée de la session, ou None."""
+    root = camera_params_dir(base)
+    if root is None or not session_id:
+        return None
+    directory = root / SESSIONS_DIRNAME / str(session_id) / SESSION_CALIBRATION_DIRNAME
+    if not profile_complete(directory):
+        return None
+    try:
+        sha, per_file = _sha256_of_files(directory)
+    except OSError:
+        return None
+    try:
+        import cv2  # noqa: F401
+    except ImportError:
+        return None
+    return LeftRectifier(CalibrationProfile(
+        name=profile_name or CALIB_PROFILE_CLASSIC,
+        directory=directory, sha256=sha, file_sha256=per_file,
+    ))
+
+
+def load_left_rectifier_by_sha(
+    sha256: str,
+    base: Optional[Path] = None,
+    profile_name: Optional[str] = None,
+) -> Optional[LeftRectifier]:
+    """Rectifieur d'une calibration rangée dont l'empreinte vaut `sha256`."""
+    if not sha256:
+        return None
+    for directory in stored_calibration_dirs(base):
+        try:
+            sha, per_file = _sha256_of_files(directory)
+        except OSError:
+            continue
+        if sha != sha256:
+            continue
+        try:
+            import cv2  # noqa: F401
+        except ImportError:
+            return None
+        return LeftRectifier(CalibrationProfile(
+            name=profile_name or CALIB_PROFILE_CLASSIC,
+            directory=directory, sha256=sha, file_sha256=per_file,
+        ))
+    return None
 
 
 def raw_metadata(reason: str = "calibration_absente") -> Dict[str, Any]:

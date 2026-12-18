@@ -11,9 +11,9 @@ from unittest.mock import patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import Q_ARG, QMetaObject, QObject, QPoint, QPointF, QUrl, Qt
+from PySide6.QtCore import Q_ARG, QElapsedTimer, QMetaObject, QObject, QPoint, QPointF, QUrl, Qt
 from PySide6.QtGui import QWheelEvent, QFont, QFontDatabase
-from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent
+from PySide6.QtQml import QQmlApplicationEngine, QQmlComponent, QQmlExpression, qmlContext
 from PySide6.QtQuick import QQuickItem
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication
@@ -126,7 +126,10 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
         QTest.qWait(80)
         return window
 
-    def test_lost_follow_click_reuses_box_without_selection_point_or_marker(self):
+    def test_click_on_a_box_after_a_lost_follow_chooses_the_fish_and_never_resumes(self):
+        # Lot U (DP2, R-PERTE) : le mode « attente de reprise » a disparu.
+        # Poisson perdu, le suivi est clos ; un clic sur un cadre choisit ce
+        # poisson, comme partout, et ne relance jamais une piste.
         fish = self.controller.fish()
         data = self.controller.data()
         measure = self.controller.measure()
@@ -164,30 +167,40 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
                 patch.object(data, "selectBoxExplicit") as select_box,
                 patch.object(self.controller.pecks(), "markFromOverlay") as mark,
             ):
+                # Un passage arrêté par la perte du poisson : ses bornes
+                # restent en mémoire, plus aucun suivi n'est engagé.
                 fish._assist_start = 0
                 fish._assist_end = 100
                 fish._set_busy(False)
-                fish._set_assist("waiting")
-                for button in (Qt.LeftButton, Qt.RightButton):
+                fish._set_assist("idle")
+                self.assertEqual(fish.followState, "")
+                self.assertFalse(view.property("followBusy"))
+                for clicks, button in enumerate((Qt.LeftButton, Qt.RightButton), start=1):
                     QTest.mouseClick(window, button, Qt.NoModifier, QPoint(150, 150))
-                self.assertEqual(launch.call_count, 2)
-                self.assertEqual(launch.call_args.args[0], fish._last_boxes[0])
-                select_track.assert_not_called()
-                select_box.assert_not_called()
+                    QTest.qWait(350)     # au-delà du délai du double-clic
+                    self.assertEqual(select_box.call_count, clicks, "le clic choisit le poisson")
+                self.assertEqual(select_box.call_args.args[0], 0)
+                self.assertEqual(select_track.call_count, 2, "le choix ordinaire d'un cadre")
+                launch.assert_not_called()
                 mark.assert_not_called()
                 self.assertEqual(points.count(), 0)
                 self.assertEqual(fish._manual_boxes, [])
-                # Hors cadre, un clic ne relance pas le suivi.
+                # Hors cadre, un clic ne relance rien non plus : c'est un point.
                 QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, QPoint(300, 250))
-                self.assertEqual(launch.call_count, 2)
+                launch.assert_not_called()
                 self.assertEqual(points.count(), 1)
-                # Glisser depuis une boîte doit toujours permettre de réencadrer.
+                # Glisser depuis une boîte qui n'est pas celle du poisson
+                # choisi reste le tracé d'un cadre (clic droit dans le vide :
+                # plus rien n'est choisi).
+                QTest.mouseClick(window, Qt.RightButton, Qt.NoModifier, QPoint(300, 250))
+                QTest.qWait(350)
+                self.assertEqual(view.property("_rightSelectedBoxIndex"), -1)
                 with patch.object(fish, "addManualBox") as draw:
                     QTest.mousePress(window, Qt.LeftButton, Qt.NoModifier, QPoint(150, 150))
                     QTest.mouseMove(window, QPoint(250, 240), 20)
                     QTest.mouseRelease(window, Qt.LeftButton, Qt.NoModifier, QPoint(250, 240))
                     draw.assert_called_once()
-                self.assertEqual(launch.call_count, 2)
+                launch.assert_not_called()
                 self.assertEqual(points.count(), 1)
         finally:
             fish._set_assist("idle")
@@ -329,59 +342,85 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
         left_points = QSignalSpy(left.pointPlaced)
         right_points = QSignalSpy(right.pointPlaced)
 
+        def click(point, button=Qt.LeftButton):
+            QTest.mouseClick(window, button, Qt.NoModifier, point)
+            QTest.qWait(350)     # au-delà du délai du double-clic
+
         QTest.mouseMove(window, QPoint(150, 150))
         self.assertEqual(left.property("_hoveredManualIndex"), 0)
-        QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, QPoint(150, 150))
-        QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, QPoint(180, 180))
-        QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, QPoint(550, 150))
-        QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, QPoint(580, 180))
+        # Lot U (décision 7) : rien de choisi, le clic gauche sur un cadre
+        # choisit ce poisson (sa fiche s'ouvre) et ne pose aucun point.
+        registry_count = data._registry.rowCount()
+        click(QPoint(150, 150))
+        self.assertEqual(fish.selectedFishIndex, 0)
+        self.assertEqual(data.selectedBoxIndex, 0)
+        self.assertTrue(data.draftActive)
+        self.assertEqual(left_points.count(), 0)
+        self.assertEqual(data._registry.rowCount(), registry_count)
+        # Poisson nouveau : les clics suivants sont des points, dans son
+        # cadre comme ailleurs.
+        for point in (QPoint(180, 180), QPoint(120, 130), QPoint(550, 150), QPoint(580, 180)):
+            click(point)
         self.assertEqual(left_points.count(), 2)
         self.assertEqual(right_points.count(), 2)
-        self.assertEqual(fish.selectedFishIndex, -1)
-        self.assertEqual(data.selectedBoxIndex, -1)
+        self.assertEqual(fish.selectedFishIndex, 0)
+        self.assertEqual(data.selectedBoxIndex, 0)
         self.assertEqual(data.selectedTrackLabel, "")
 
-        # Le clic droit sélectionne sans poser de point ni créer d'observation.
-        registry_count = data._registry.rowCount()
-        QTest.mouseClick(window, Qt.RightButton, Qt.NoModifier, QPoint(150, 150))
+        # Le clic droit reste l'équivalent : il choisit sans poser de point ni
+        # créer d'observation.
+        click(QPoint(150, 150), Qt.RightButton)
         self.assertEqual(fish.selectedFishIndex, 0)
         self.assertEqual(data.selectedBoxIndex, 0)
         self.assertEqual(left_points.count(), 2)
         self.assertEqual(data._registry.rowCount(), registry_count)
-        QTest.mouseClick(window, Qt.RightButton, Qt.NoModifier, QPoint(300, 250))
-        self.assertEqual(fish.selectedFishIndex, -1)
-        self.assertEqual(data.selectedBoxIndex, -1)
 
-        # Sans sélection préalable au clic droit, une bbox manuelle ne vole
-        # jamais les clics de mesure, même à l'intérieur.
-        fish._last_boxes = []
-        fish._manual_boxes = []
-        fish._manual_by_frame.clear()
-        fish.addManualBox(100.0, 100.0, 200.0, 200.0)
+        # Un autre cadre ne vole jamais les clics de mesure du poisson en
+        # cours, même à l'intérieur : le clic reste un point.
+        fish.addManualBox(220.0, 100.0, 300.0, 200.0)
         manual_count = fish.lastBoxCount
-        for point in (
-            QPoint(150, 150), QPoint(175, 165),
-            QPoint(550, 150), QPoint(580, 180),
-        ):
-            QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, point)
+        self.assertEqual(manual_count, 2)
+        chosen = data.selectedBoxIndex
+        measure.clearPoints()
+        for point in (QPoint(250, 150), QPoint(275, 165), QPoint(650, 150), QPoint(680, 180)):
+            click(point)
         self.assertEqual(left_points.count(), 4)
         self.assertEqual(right_points.count(), 4)
         self.assertEqual(fish.lastBoxCount, manual_count)
+        self.assertEqual(data.selectedBoxIndex, chosen)
+        self.assertTrue(data.draftActive)
+
+        # La fiche abandonnée, plus rien n'est choisi.
+        data.abandonFiche()
+        QTest.qWait(100)
+        self.assertFalse(data.draftActive)
+        self.assertEqual(fish.selectedFishIndex, -1)
+        self.assertEqual(data.selectedBoxIndex, -1)
 
         # Hors placement, le clic droit sélectionne et une vraie piste seule
         # active les actions d'événement.
         left.setProperty("placementEnabled", False)
         fish._manual_boxes = []
+        fish._manual_by_frame.clear()
         fish._last_boxes = [{
             "x1": 100.0, "y1": 100.0, "x2": 200.0, "y2": 200.0,
             "track_id": 7, "cls_name": "fish", "conf": 0.9,
         }]
         fish._publish_overlay()
-        QTest.mouseClick(window, Qt.RightButton, Qt.NoModifier, QPoint(150, 150))
+        click(QPoint(150, 150), Qt.RightButton)
         self.assertEqual(data.selectedTrackLabel, "7")
         self.assertEqual(left_points.count(), 4)
+        # Clic droit dans le vide : plus rien n'est choisi.
+        data.abandonFiche()
+        click(QPoint(300, 250), Qt.RightButton)
+        self.assertEqual(fish.selectedFishIndex, -1)
+        self.assertEqual(data.selectedBoxIndex, -1)
 
-    def test_focused_registry_row_drives_next_action_before_box_count(self):
+    def test_focused_registry_row_opens_its_fiche_before_box_count(self):
+        """Une ligne du registre ouverte prime sur le nombre de cadres : la
+        fiche montre ce poisson, pas l'invitation à en tracer un (réécrit sur
+        la vraie fiche, `FishWorkflowPanel`, depuis le retrait du panneau mort).
+        """
         data = self.controller.data()
         fish = self.controller.fish()
         measure = self.controller.measure()
@@ -395,60 +434,62 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
         data._edit_measurement_mm = 0.0
         data.selectedAnnIdChanged.emit()
         data.selectedObservationChanged.emit()
-
-        window = self._create_window("""
-            import QtQuick
-            import QtQuick.Window
-            import AquaMeasure
-            Window {
-                width: 500; height: 700
-                MeasureRegistryPanel { anchors.fill: parent }
-            }
-        """)
-        panel = window.findChild(QObject, "measureRegistryPanel")
-        self.assertIsNotNone(panel)
-        next_action = panel.property("nextAction")
-        self.assertIn("Identifiez le poisson", next_action)
-        self.assertNotIn("Tracez un cadre", next_action)
-        data._edit_measurement_mm = 120.0
-        data.editMeasurementMmChanged.emit()
-        self.app.processEvents()
-        self.assertIn("Identifiez le poisson", panel.property("nextAction"))
+        try:
+            window = self._create_window("""
+                import QtQuick
+                import QtQuick.Window
+                import AquaMeasure
+                Window {
+                    width: 500; height: 700
+                    FishWorkflowPanel { anchors.fill: parent }
+                }
+            """)
+            panel = window.findChild(QObject, "fishWorkflowPanel")
+            self.assertIsNotNone(panel)
+            self.assertTrue(panel.property("hasFish"))
+            empty = self._visual_child(window.contentItem(), "fishWorkflowEmptyState")
+            self.assertFalse(empty.isVisible())
+            # Lot U : non identifié, le champ Espèce reste vide (rien n'est
+            # inventé à la place du nom) ; le titre dit le poisson.
+            self.assertEqual(panel.property("fieldDisplay"), "")
+            self.assertTrue(str(panel.property("ficheTitle")).startswith("Poisson"))
+            data._edit_measurement_mm = 120.0
+            data.editMeasurementMmChanged.emit()
+            self.app.processEvents()
+            self.assertFalse(empty.isVisible())
+        finally:
+            data.clearSelection()
+            self.app.processEvents()
 
     def test_refresh_registry_button_does_not_collapse_panel(self):
+        """Lot S : « Actualiser » et « Ouvrir les données » sont retirés de
+        l'en-tête du registre (il se relit seul ; Données a son onglet)."""
         window = self._create_window("""
             import QtQuick
             import QtQuick.Window
             import AquaMeasure
             Window {
-                width: 600; height: 700
-                MeasureRegistryPanel { anchors.fill: parent }
+                width: 1200; height: 400
+                CompactRegistryPanel { anchors.fill: parent; dense: true }
             }
         """)
-        panel = window.findChild(QObject, "measureRegistryPanel")
-        button = window.findChild(QObject, "refreshRegistryButton")
+        panel = window.findChild(QObject, "compactRegistryPanel")
         self.assertIsNotNone(panel)
-        self.assertIsNotNone(button)
-        self.assertTrue(panel.property("expanded"))
-
-        clicked = QSignalSpy(button.clicked)
-        # Le bord gauche était recouvert par la zone invisible de repli.
-        scene_pos = button.mapToScene(
-            QPointF(2.0, float(button.property("height")) / 2.0)
-        )
-        QTest.mouseClick(
-            window,
-            Qt.LeftButton,
-            Qt.NoModifier,
-            QPoint(round(scene_pos.x()), round(scene_pos.y())),
-        )
-
-        self.assertEqual(clicked.count(), 1)
-        self.assertTrue(panel.property("expanded"))
+        self.assertFalse(panel.property("collapsed"))
+        for name in ("denseRefreshButton", "denseOpenDataButton",
+                     "refreshRegistryButton", "openDetailedRegistryButton"):
+            self.assertIsNone(self._visual_child(window.contentItem(), name), name)
 
     def test_saving_fish_removes_visible_measurement_handles_only_on_success(self):
         data = self.controller.data()
         measure = self.controller.measure()
+        # Ce test regarde le contrôleur et une vue seule. Les fenêtres des
+        # tests précédents sont fermées : une fiche du poisson encore à
+        # l'écran refermerait la fiche après l'enregistrement (lot M).
+        for obj in self._qml_objects:
+            if hasattr(obj, "close"):
+                obj.close()
+        self.app.processEvents()
         data.clearSelection()
         data._db_ok = True
         data._busy = False
@@ -510,7 +551,9 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
         }]
         fish._manual_boxes = []
         fish._publish_overlay()
-        data.selectBoxIndex(0)
+        data._db_ok = True
+        data.dbAvailableChanged.emit()
+        data.clearSelection()
         data._pending_stereo_mm = 0.0
         data.pendingStereoMeasureMmChanged.emit()
 
@@ -519,12 +562,22 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
             import QtQuick.Window
             import AquaMeasure
             Window { width: 700; height: 700
-                MeasureRegistryPanel { anchors.fill: parent }
+                FishWorkflowPanel { anchors.fill: parent }
             }
         """)
         button = window.findChild(QObject, "saveFishButton")
         self.assertIsNotNone(button)
-        self.assertTrue(button.property("enabled"))
+        try:
+            # Clic droit sur le cadre : la fiche s'ouvre sans aucun point posé,
+            # et « Enregistrer le poisson » est utilisable tout de suite.
+            data.selectBoxExplicit(0)
+            self.app.processEvents()
+            self.assertTrue(data.property("draftActive"))
+            self.assertEqual(data._pending_stereo_mm, 0.0)
+            self.assertTrue(button.property("actionable"))
+        finally:
+            data.clearSelection()
+            self.app.processEvents()
 
     def test_panel_shows_the_prefilled_draft_before_any_write(self):
         """Le panneau doit décrire l'ordre réel : fiche d'abord, écriture après.
@@ -555,50 +608,59 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
             import QtQuick.Window
             import AquaMeasure
             Window { width: 700; height: 900
-                MeasureRegistryPanel { anchors.fill: parent }
+                FishWorkflowPanel { anchors.fill: parent }
             }
         """)
-        panel = window.findChild(QObject, "measureRegistryPanel")
+        root = window.contentItem()
+        panel = window.findChild(QObject, "fishWorkflowPanel")
         save_button = window.findChild(QObject, "saveFishButton")
-        measure_row = window.findChild(QObject, "draftMeasurementRow")
-        measure_value = window.findChild(QObject, "draftMeasurementValue")
+        guide = self._visual_child(root, "fishGuideSteps")
+        measure_value = self._visual_child(root, "draftMeasurementValue")
+        # Lot U : « Retirer la mesure » est au menu « … » de l'en-tête.
         clear_measure = window.findChild(QObject, "clearMeasurementButton")
-        clear_selection = window.findChild(QObject, "clearSelectionButton")
-        for widget in (panel, save_button, measure_row, measure_value,
+        clear_selection = self._visual_child(root, "clearSelectionButton")
+        state = self._visual_child(root, "fishStateText")
+        for widget in (panel, save_button, guide, measure_value,
                        clear_measure, clear_selection):
             self.assertIsNotNone(widget)
 
         try:
-            # Aucun poisson choisi : le panneau invite au clic droit, pas à
-            # « ajouter une ligne ».
+            # Aucun poisson choisi : la fiche invite à choisir le poisson, pas
+            # à « ajouter une ligne » (lot R : trois titres, sans les phrases).
             self.assertFalse(data.property("draftActive"))
-            self.assertIn("Clic droit", panel.property("nextAction"))
-            self.assertEqual(
-                save_button.property("text"), "Enregistrer le poisson",
-            )
-            self.assertFalse(measure_row.property("visible"))
+            self.assertTrue(guide.isVisible())
+            steps = [str(item.property("title") or "") for item in guide.childItems()]
+            self.assertEqual(steps[0], "Choisissez le poisson")
+            self.assertFalse([item for item in guide.childItems() if item.property("detail")])
+            self.assertEqual(save_button.property("text"), "Enregistrer")
+            self.assertFalse(save_button.property("visible"), "rien à enregistrer sans poisson")
+            self.assertFalse(measure_value.isVisible())
 
             # Le geste du clic droit : la fiche s'ouvre, rien n'est écrit.
             data.selectBoxExplicit(0)
             self.app.processEvents()
             self.assertTrue(data.property("draftActive"))
             self.assertEqual(data.selectedAnnId, "")
-            self.assertEqual(
-                save_button.property("text"), "Enregistrer le poisson",
-            )
+            self.assertTrue(save_button.property("visible"))
             self.assertTrue(save_button.property("actionable"))
-            self.assertIn("Enregistrer le poisson", panel.property("nextAction"))
-            self.assertTrue(measure_row.property("visible"))
-            self.assertIn("non mesurée", measure_value.property("text"))
-            self.assertFalse(clear_measure.property("visible"))
-            self.assertTrue(clear_selection.property("actionable"))
+            self.assertEqual(panel.property("ficheTitle"), "Nouveau poisson")
+            self.assertEqual(state.property("text"), "Non enregistré")
+            self.assertTrue(measure_value.isVisible())
+            self.assertIn("Non mesurée", measure_value.property("text"))
+            self.assertFalse(panel.property("canClearMeasure"))
+            self.assertTrue(clear_selection.isVisible())
 
             # La mesure alimente la fiche, et se retire.
             data.setEditMeasurementMm(154.0)
             self.app.processEvents()
-            self.assertIn("154.0 mm", measure_value.property("text"))
-            self.assertTrue(clear_measure.property("visible"))
-            self.assertIn("la longueur", panel.property("nextAction"))
+            QTest.qWait(700)  # le chiffre glisse vers sa valeur
+            # Virgule décimale à l'écran, comme le dock (retour terrain pv4).
+            self.assertIn("154,0", measure_value.property("text"))
+            self.assertTrue(panel.property("canClearMeasure"))
+            self.assertEqual(clear_measure.property("text"), "Retirer la mesure")
+            # Lot U : plus de note sous la longueur ; l'état reste dit une fois.
+            self.assertIsNone(panel.property("lengthNote"))
+            self.assertEqual(state.property("text"), "Non enregistré")
         finally:
             data.clearSelection()
             self.app.processEvents()
@@ -653,16 +715,35 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
 
             self.assertTrue(data.property("registryRowDirty"))
             self.assertTrue(add_button.property("actionable"))
-            self.assertEqual(add_button.property("text"), "Enregistrer le poisson")
+            self.assertEqual(add_button.property("text"), "Enregistrer")
             fish._last_boxes = []
             fish.detectionChanged.emit()
             self.app.processEvents()
             self.assertTrue(add_button.property("actionable"))
-            with patch.object(data, "_save_selected_row", return_value=True) as update:
-                self.assertTrue(QMetaObject.invokeMethod(add_button, "clicked"))
-                update.assert_called_once_with("", "NA", "")
             # La sortie de secours n'apparaît que quand elle a un sens.
             self.assertTrue(discard.property("visible"))
+            saved = QSignalSpy(data.fishSaved)
+            with patch.object(data, "_save_selected_row", return_value=True) as update:
+                self.assertTrue(QMetaObject.invokeMethod(add_button, "clicked"))
+                if update.call_count == 0:
+                    # Base neuve, personne d'identifié : le premier
+                    # enregistrement demande le nom ; « Plus tard »
+                    # enregistre quand même.
+                    later = window.findChild(QObject, "annotatorLater")
+                    self.assertTrue(later.property("visible"))
+                    self.assertTrue(QMetaObject.invokeMethod(later, "clicked"))
+                update.assert_called_once_with("", "NA", "")
+            # L'enregistrement abouti le dit ; lot U : la fiche reste ouverte
+            # sur ce poisson (on marque tout de suite), les puces ignorant le
+            # clic un instant.
+            self.assertEqual(saved.count(), 1)
+            self.assertEqual(saved.at(0)[0], "ann-dirty")
+            self.assertTrue(str(saved.at(0)[1]).startswith("Poisson enregistré"))
+            self.app.processEvents()
+            self.assertEqual(data.selectedAnnId, "ann-dirty")
+            panel = window.findChild(QObject, "fishWorkflowPanel")
+            self.assertTrue(panel.property("isSaved"))
+            self.assertTrue(panel.property("saveGuard"))
         finally:
             data.discardRowEdits()
             data._selected_ann_id = ""
@@ -689,7 +770,9 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
                 FishWorkflowPanel { anchors.fill: parent }
             }
         """)
-        genus = window.findChild(QObject, "genusTaxonField")
+        # Lot U : un seul champ, qui montre le rang le plus fin connu (ici le genre).
+        self.assertIsNone(window.findChild(QObject, "genusTaxonField"))
+        genus = window.findChild(QObject, "speciesTaxonField")
         discard = window.findChild(QObject, "discardTaxonButton")
         self.assertIsNotNone(genus)
         self.assertEqual(genus.property("inputText"), "Trachinotus")
@@ -703,14 +786,16 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
             self.assertTrue(field.property("activeFocus"))
 
             field.setProperty("text", "NA")
+            field.textEdited.emit()
             self.app.processEvents()
-            self.assertEqual(data.editGenus, "NA")
+            self.assertEqual(data.editSpecies, "NA")
             self.assertTrue(data.property("registryRowDirty"))
+            self.assertTrue(discard.property("visible"), "« Modifié · Annuler »")
 
             discard.clicked.emit()
             self.app.processEvents()
 
-            self.assertEqual(data.editGenus, "Trachinotus")
+            self.assertEqual((data.editGenus, data.editSpecies), ("Trachinotus", ""))
             self.assertEqual(genus.property("inputText"), "Trachinotus")
         finally:
             data.discardRowEdits()
@@ -719,7 +804,11 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
             data._snapshot_row_state()
             self.app.processEvents()
 
-    def test_duration_controls_lock_type_then_remove_only_the_interval(self):
+    def test_follow_chip_locks_type_then_cross_removes_only_the_interval(self):
+        """Lot U : une durée est un suivi. La puce du type l'ouvre et devient
+        le bouton d'arrêt ; le type est figé tant que le suivi est ouvert (les
+        autres puces attendent). La croix de la liste datée ne retire que la
+        durée, jamais la piste, d'un clic et sans question."""
         pecks, measure, data, ann_id, track_id, _point = self._prepare_fish_chain(88)
         fish = self.controller.fish()
         fish.cancelGrazingAnalysis()
@@ -730,35 +819,63 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
             import QtQuick
             import QtQuick.Window
             import AquaMeasure
-            Window { width: 320; height: 1000
+            Window { width: 320; height: 1400
                 FishWorkflowPanel { anchors.fill: parent }
             }
         """)
-        block = window.findChild(QObject, "trackFollowBlock")
-        block.setProperty("followMode", 0)
-        block.setProperty("behaviorSpan", 1)
-        block.setProperty("durationKey", "grazing")
-        measure._frame_index = 11
-        measure.frameIndexChanged.emit()
         self.app.processEvents()
-        QMetaObject.invokeMethod(window.findChild(QObject, "trackFollowInButton"), "clicked")
+        root = window.contentItem()
+        for gone in ("durationTypeChip_grazing", "durationStartChip", "durationEndChip", "gestureDuration"):
+            self.assertIsNone(self._visual_child(root, gone), gone)
+        chip = self._visual_child(root, "followChip_grazing")
+        others = [self._visual_child(root, "followChip_" + row["key"])
+                  for row in data.durationEventTypes if row["key"] != "grazing"]
+        self.assertTrue(chip.property("actionable"))
+        self.assertTrue(all(other.property("actionable") for other in others))
+        # La puce ouvre un suivi de CE type, chez le contrôleur du suivi.
+        with patch.object(type(fish), "beginBehaviorFollow", autospec=True, return_value=True) as begin:
+            QMetaObject.invokeMethod(chip, "clicked")
+        self.assertEqual([call.args[1] for call in begin.call_args_list], ["grazing"])
+        panel = self._visual_child(root, "fishEventsPanel")
+        # Le suivi ouvert, tel que le contrôleur le tient : type figé, début posé.
+        fish._graze_behavior = ("grazing", "Broutage")
+        fish._graze_start_abs = int(measure.leftAbsFrame)
+        fish._set_grazing_workflow("marked", "")
+        self.addCleanup(fish._set_grazing_workflow, "idle", "")
+        self.addCleanup(setattr, fish, "_graze_behavior", None)
         self.app.processEvents()
-        self.assertTrue(fish.trackFollowStartMarked, fish.statusText)
-        for name in ("followModeTabs", "behaviorSpanTabs", "durationBehaviorSelector"):
-            self.assertFalse(window.findChild(QObject, name).property("enabled"), name)
-        measure._frame_index = 14
-        measure.frameIndexChanged.emit()
-        QMetaObject.invokeMethod(window.findChild(QObject, "trackFollowOutButton"), "clicked")
+        self.assertEqual(fish.followKey, "grazing")
+        self.assertTrue(chip.property("live"), "la même puce devient le bouton d'arrêt")
+        self.assertEqual(panel.property("followKey"), "grazing")
+        # Le type est figé : une autre puce ne répond pas pendant le suivi.
+        with patch.object(type(fish), "beginBehaviorFollow", autospec=True, return_value=True) as again:
+            for other in others:
+                self.assertFalse(other.property("actionable"))
+                QMetaObject.invokeMethod(other, "clicked")
+            QMetaObject.invokeMethod(panel, "toggleFollow", Q_ARG("QVariant", "un-autre-type"))
+        self.assertEqual(again.call_count, 0)
+        fish._graze_behavior = None
+        fish._set_grazing_workflow("idle", "")
         self.app.processEvents()
-        self.assertEqual(fish.grazingWorkflowState, "success", fish.statusText)
+        # La durée bornée, écrite par le contrôleur sur la piste du poisson
+        # (ce que fait la fin d'un suivi, R-DURÉE-GARDÉE).
+        self.assertTrue(data.saveFollowDuration(ann_id, "grazing", measure.leftAbsFrameAt(11),
+                                                measure.leftAbsFrameAt(14)), data.statusText)
+        self.app.processEvents()
+        intervals = [row for row in data.selectedFishEvents if row["scope"] == "interval"]
+        self.assertEqual(len(intervals), 1)
+        self.assertEqual(intervals[0]["key"], "grazing")
         self.assertEqual(data.selectedTrackDbId, track_id)
-        self.assertEqual(len([row for row in data.selectedObservationEvents if row["scope"] == "interval"]), 1)
-        self.assertTrue(window.findChild(QObject, "followModeTabs").property("enabled"))
-        remove = self._visual_child(window.contentItem(), "observationEventRemoveButton")
-        self.assertIsNotNone(remove)
-        QMetaObject.invokeMethod(remove, "clicked")
+        # La croix : un clic, plus de question « Retirer / Garder ».
+        QMetaObject.invokeMethod(panel, "removeEvent", Q_ARG("QVariant", intervals[0]["eventId"]),
+                                        Q_ARG("QVariant", intervals[0]["kind"]))
         self.app.processEvents()
-        self.assertFalse(any(row["scope"] == "interval" for row in data.selectedObservationEvents))
+        self.assertIsNone(self._visual_child(root, "fishEventConfirmRemove"))
+        self.assertTrue(self._visual_child(root, "fishEventUndoLine").isVisible(), "« Retiré » se lit")
+        # La durée est partie, le trajet reste : sa ligne « Trajet » le dit.
+        left = [(row["key"], row["label"], row["state"]) for row in data.selectedFishEvents
+                if row["scope"] == "interval"]
+        self.assertEqual(left, [("", "Trajet", "trajet")])
         self.assertEqual(data.selectedTrackDbId, track_id)
 
     def test_measurement_workspace_keeps_views_and_unique_editor_at_two_sizes(self):
@@ -772,22 +889,74 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
                 SidePanelSplitShell {
                     anchors.fill: parent
                     collapsibleSettings: true
-                    MeasurePage { anchors.fill: parent; anchors.margins: 8 }
+                    MeasurePage { objectName: "measurePage"; anchors.fill: parent; anchors.margins: 8 }
                 }
             }
         """)
+        page = window.findChild(QQuickItem, "measurePage")
+        self.assertIsNotNone(page)
+
+        def theme(expression):
+            return QQmlExpression(qmlContext(page), page, expression).evaluate()[0]
+
+        def settled(width):
+            # Suite chargée : le redimensionnement hors écran arrive en
+            # retard et l'entrée de la fiche peut n'avoir commencé que juste
+            # avant. On attend la fin de l'entrée, pas une durée fixe.
+            timer = QElapsedTimer()
+            timer.start()
+            while timer.elapsed() < 3000:
+                reveal = float(page.property("dockReveal"))
+                if window.width() == width and (reveal <= 0.001 or reveal >= 0.999):
+                    break
+                QTest.qWait(20)
+            QTest.qWait(50)
+
+        theme("Theme.measureDockHidden = false; Theme.measureRegistryDrawerOpen = true; true")
         for width, height in ((1280, 800), (1600, 900)):
             window.setWidth(width)
             window.setHeight(height)
-            QTest.qWait(100)
-            work = window.findChild(QQuickItem, "measurementWorkflowPane")
+            QTest.qWait(400)
+            settled(width)
+            # Lot U : une seule mise en page de 1280 à 2560. Fiche à droite
+            # sur toute la hauteur (resserrée sous 1560 px), registre sous
+            # les vues ; plus de panneaux latéraux ni de rails repliables.
+            for gone in ("measurementWorkspaceSplit", "measurementWorkflowPane", "measurementRegistryPane",
+                         "measureLeftRail", "measureRightRail"):
+                self.assertIsNone(window.findChild(QQuickItem, gone), (gone, width))
             video = window.findChild(QQuickItem, "measurementVideoPane")
-            registry = window.findChild(QQuickItem, "measurementRegistryPane")
-            self.assertGreaterEqual(work.width(), 280)
-            self.assertGreaterEqual(video.width(), 600)
-            self.assertGreaterEqual(registry.width(), 220)
+            registry = window.findChild(QQuickItem, "compactRegistryPanel")
+            rail = window.findChild(QQuickItem, "measureFicheRail")
+            dock_item = window.findChild(QQuickItem, "measureDock")
+            left = window.findChild(QQuickItem, "leftStereoView")
+            self.assertTrue(page.property("dockMode"), width)
+            self.assertFalse(page.property("videosLarge"), width)
+            wanted = "Theme.measureFicheRailWidth" if width >= 1560 else "Theme.measureFicheRailNarrowWidth"
+            self.assertAlmostEqual(rail.width(), theme("Theme.sz(%s)" % wanted), delta=1, msg=width)
+            self.assertTrue(rail.isVisible(), width)
+            self.assertTrue(dock_item.isVisible(), width)
+            self.assertGreaterEqual(video.width(), width - 20, width)
+            shown = left.width()
+            self.assertGreaterEqual(shown, 480, width)
+            # « Vidéos en grand » masque le registre ; la fiche du poisson
+            # choisi reste (ses raccourcis ne sont jamais muets). Puis tout
+            # revient.
+            self.assertTrue(page.property("ficheOpen"), width)
+            QMetaObject.invokeMethod(page, "toggleBigVideos")
+            QTest.qWait(400)
+            settled(width)
+            self.assertTrue(page.property("videosLarge"), width)
+            self.assertTrue(rail.isVisible(), width)
+            self.assertFalse(dock_item.isVisible(), width)
+            self.assertGreaterEqual(left.width(), shown - 1, width)
+            QMetaObject.invokeMethod(page, "toggleBigVideos")
+            QTest.qWait(400)
+            settled(width)
+            self.assertFalse(page.property("videosLarge"), width)
+            self.assertTrue(rail.isVisible() and dock_item.isVisible(), width)
+            self.assertAlmostEqual(left.width(), shown, delta=1, msg=width)
             self.assertEqual(len(window.findChildren(QObject, "saveFishButton")), 1)
-            for name in ("familyTaxonField", "measureSelectedBoxButton", "trackFollowInButton", "peckMarkButton"):
+            for name in ("speciesTaxonField", "measureSelectedBoxButton", "gestureFollow", "gestureInstant"):
                 self.assertEqual(len(window.findChildren(QObject, name)), 1, name)
                 self.assertIsNone(registry.findChild(QObject, name), name)
             for name in ("measurementCountSpin", "validateFrameCountButton"):
@@ -801,12 +970,16 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
             QTest.qWait(160)
             self.assertTrue(drawer.property("opened"))
             self.assertGreater(drawer.property("height"), height * .8)
-            self.assertEqual(video.width(), before)
+            # 30/11/2026 : le tiroir pousse la vidéo, il ne recouvre plus la
+            # caméra gauche.
+            QTest.qWait(400)
+            self.assertLess(video.width(), before)
             body = window.findChild(QQuickItem, "measurementSettingsBody")
             self.assertIsNotNone(body)
             self.assertGreater(body.height(), height * .7)
             window.grabWindow().save(str(APP_ROOT.parent / "build" / f"workspace-{width}.png"))
             QMetaObject.invokeMethod(drawer, "close")
+            QTest.qWait(400)
 
         QMetaObject.invokeMethod(drawer, "open")
         QTest.qWait(160)
@@ -948,7 +1121,7 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
         self.assertIsNotNone(overlay)
         self.assertTrue(overlay.property("visible"))
 
-    def test_app_combo_explicitly_replaces_focused_a_with_b(self):
+    def test_explicit_box_choice_replaces_focused_a_with_b(self):
         data = self.controller.data()
         fish = self.controller.fish()
         measure = self.controller.measure()
@@ -977,18 +1150,25 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
             import QtQuick.Window
             import AquaMeasure
             Window { width: 600; height: 700
-                MeasureRegistryPanel { anchors.fill: parent }
+                FishWorkflowPanel { anchors.fill: parent }
             }
         """)
-        selector = window.findChild(QObject, "boxToAddSelector")
-        self.assertIsNotNone(selector)
-        invoked = QMetaObject.invokeMethod(
-            selector, "activated", Qt.DirectConnection, Q_ARG(int, 1),
-        )
-        self.assertTrue(invoked)
-        self.assertEqual(data.selectedAnnId, "")
-        self.assertFalse(fish.focusBox.get("valid"))
-        self.assertEqual(data.selectedBoxIndex, 1)
+        panel = window.findChild(QObject, "fishWorkflowPanel")
+        self.assertTrue(panel.property("isSaved"))
+        # Le choix explicite d'un autre cadre passe par le slot du clic droit
+        # (`MeasureStereoView`) ; le menu déroulant du panneau mort n'existe
+        # plus, la règle reste : B remplace A, rien d'enregistré n'est gardé.
+        try:
+            data.selectBoxExplicit(1)
+            self.app.processEvents()
+            self.assertEqual(data.selectedAnnId, "")
+            self.assertFalse(fish.focusBox.get("valid"))
+            self.assertEqual(data.selectedBoxIndex, 1)
+            self.assertFalse(panel.property("isSaved"))
+            self.assertTrue(data.property("draftActive"))
+        finally:
+            data.clearSelection()
+            self.app.processEvents()
 
     def test_right_click_selects_without_arming_edition(self):
         """Le clic droit selectionne, comme sur n'importe quelle bbox.
@@ -1194,9 +1374,14 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
             data.editSpecies = "Chromis chromis"
             edit = window.findChild(QObject, "editSelectedBoxButton")
             self.assertTrue(edit.isVisible())
+            # Cadre choisi : le crayon et la croix, sans bulle d'aide (lot N).
+            hint = window.findChild(QObject, "manualEditHint")
+            self.assertTrue(window.findChild(QObject, "deleteSelectedBoxButton").isVisible())
+            self.assertFalse(hint.isVisible(), "une phrase d'aide couvre l'image du cadre choisi")
             pos = edit.mapToScene(QPointF(edit.width()/2, edit.height()/2)).toPoint()
             QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, pos)
             self.assertTrue(view.property("_manualEditActive"))
+            self.assertTrue(hint.isVisible(), "l'édition armée dit ses gestes")
             QTest.mousePress(window, Qt.LeftButton, Qt.NoModifier, QPoint(200, 200))
             QTest.mouseMove(window, QPoint(228, 218), delay=30)
             QTest.mouseRelease(window, Qt.LeftButton, Qt.NoModifier, QPoint(228, 218))
@@ -1220,8 +1405,15 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
         self.assertEqual(fish.lastBoxCount, 0)
         fish._auto_box_edits.clear()
 
-    def test_real_drag_draws_bbox_without_point_or_implicit_selection(self):
+    def test_real_drag_draws_bbox_without_point_and_opens_its_fiche(self):
+        """Tracer un cadre ne pose pas de point et choisit ce poisson.
+
+        Décision du pilote du 27/11/2026 (tour des pages) : le cadre tracé
+        ouvre la fiche, comme un clic droit. Il n'est pas pour autant en
+        modification : le crayon seul arme l'édition.
+        """
         fish = self.controller.fish()
+        data = self.controller.data()
         measure = self.controller.measure()
         measure._frame_count = 10
         measure._frame_width = 400
@@ -1254,12 +1446,18 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
         self.app.processEvents()
         self.assertEqual(placed.count(), 0)
         self.assertEqual(fish.lastBoxCount, 1)
-        self.assertEqual(view.property("_rightSelectedBoxIndex"), -1)
-        self.assertEqual(fish.selectedFishIndex, -1)
+        self.assertEqual(view.property("_rightSelectedBoxIndex"), 0)
+        self.assertEqual(fish.selectedFishIndex, 0)
+        self.assertEqual(data.selectedBoxIndex, 0)
+        self.assertTrue(data.draftActive)
+        self.assertFalse(view.property("_manualEditActive"))
 
+        # Un clic dans le cadre choisi pose le point A : il ne déplace pas
+        # le cadre et ne retire pas la sélection.
         QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, QPoint(100, 110))
         self.assertEqual(placed.count(), 1)
-        self.assertEqual(view.property("_rightSelectedBoxIndex"), -1)
+        self.assertEqual(view.property("_rightSelectedBoxIndex"), 0)
+        self.assertEqual(fish.lastBoxCount, 1)
         QTest.mouseClick(window, Qt.RightButton, Qt.NoModifier, QPoint(100, 110))
         self.assertEqual(view.property("_rightSelectedBoxIndex"), 0)
         QTest.keyClick(window, Qt.Key_Delete)
@@ -1309,8 +1507,20 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
         self.assertIsNotNone(pointer)
         self.assertIsNotNone(hint)
 
+        # Lot U (décision 7) : rien de choisi, le premier clic sur le cadre
+        # choisit ce poisson ; les deux suivants posent A et B.
+        data = self.controller.data()
+        data.abandonFiche()
+        self.addCleanup(data.abandonFiche)
+        self.app.processEvents()
         QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, QPoint(120, 140))
+        QTest.qWait(350)     # au-delà du délai du double-clic
+        self.assertTrue(data.draftActive)
+        self.assertEqual(measure.measureStep, 0)
+        QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, QPoint(120, 140))
+        QTest.qWait(350)
         QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, QPoint(180, 160))
+        QTest.qWait(350)
         self.assertEqual(measure.measureStep, 2)
 
         # La bbox est sélectionnée, mais le point B garde la priorité au drag.
@@ -1692,18 +1902,28 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
         context_qml = (
             APP_ROOT / "qml" / "components" / "ContextSidePanel.qml"
         ).read_text(encoding="utf-8")
+        # La fiche réelle du poisson (le panneau mort qui la doublait est retiré).
         panel_qml = (
-            APP_ROOT / "qml" / "components" / "MeasureRegistryPanel.qml"
+            APP_ROOT / "qml" / "components" / "FishWorkflowPanel.qml"
         ).read_text(encoding="utf-8")
-        follow_qml = (APP_ROOT / "qml/components/FishFollowPanel.qml").read_text(encoding="utf-8")
+        # Lot U : le panneau de suivi à part est supprimé ; « Suivre » est le
+        # second geste de la fiche (FishEventsPanel), par un seul point d'entrée.
+        self.assertFalse((APP_ROOT / "qml/components/FishFollowPanel.qml").exists())
+        events_qml = (APP_ROOT / "qml/components/FishEventsPanel.qml").read_text(encoding="utf-8")
         self.assertNotIn("Fish.beginTrackFollow()", panel_qml)
+        self.assertNotIn("Fish.beginTrackFollow()", events_qml)
         self.assertNotIn("FishFollowPanel", context_qml)
-        self.assertIn("FishFollowPanel", (APP_ROOT / "qml/components/FishWorkflowPanel.qml").read_text(encoding="utf-8"))
-        for source in (follow_qml,):
-            self.assertIn("Fish.beginTrackFollow()", source)
-            self.assertIn("Fish.finishTrackFollow()", source)
-            self.assertIn("Fish.cancelGrazingAnalysis()", source)
+        self.assertNotIn("FishFollowPanel", events_qml)
+        self.assertIn("FishEventsPanel", panel_qml)
+        for call in ("Fish.toggleFollow(key)", "Fish.cancelGrazingAnalysis()"):
+            self.assertIn(call, events_qml)
         for retire in (
+            # Contrat branché : un seul point d'entrée, `toggleFollow` ; plus
+            # d'appel direct aux deux moitiés du geste ni aux anciens états.
+            "Fish.finishTrackFollow()",
+            "Fish.beginBehaviorFollow(",
+            "Fish.trackFollowActive",
+            "Fish.trackFollowStartMarked",
             "Fish.beginGrazingAnalysis()",
             "Fish.finishGrazingAndAnalyze()",
             "Fish.setTrackInAtCurrent()",
@@ -1721,19 +1941,19 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
         # decrochage. Un suivi demarre depuis la fiche du poisson, sinon la
         # piste produite ne rejoint aucune observation.
         self.assertNotIn("Suivre le poisson encadré", main_qml)
+        # Lot S : le menu « Détection & suivi » est retiré en entier (il
+        # doublait le tiroir de Mesure ; ces lignes n'y étaient plus visibles).
         for old_action in (
             "Reprendre le suivi du poisson encadré",
             "Numéroter les poissons (suivi automatique)",
+            "Détection & suivi",
         ):
-            position = main_qml.index(old_action)
-            declaration = main_qml[max(0, position - 220):position]
-            self.assertIn("visible: App.currentPage !== 4", declaration)
+            self.assertNotIn(old_action, main_qml)
         # Le panneau doit décrire l'ordre RÉEL : on ouvre la fiche du poisson
         # (rien n'est écrit), on vérifie la taxonomie proposée, on mesure, puis
         # un seul bouton enregistre. « Ajouter ce cadre au registre » nommait
         # l'ancien ordre inverse - créer la ligne d'abord, l'identifier après.
-        self.assertIn('qsTr("Enregistrer le poisson")', panel_qml)
-        self.assertIn('qsTr("Enregistrer le poisson")', panel_qml)
+        self.assertIn('property string text: qsTr("Enregistrer")', panel_qml)
         self.assertNotIn('qsTr("Ajouter ce cadre au registre")', panel_qml)
         self.assertIn("Data.saveFish(", panel_qml)
         self.assertNotIn("saveTaxonButton", panel_qml)
@@ -1749,9 +1969,11 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
         fishial_qml = (
             APP_ROOT / "qml" / "pages" / "data" / "FishialLibraryTab.qml"
         ).read_text(encoding="utf-8")
-        self.assertIn("Exporter en COCO", export_qml)
-        self.assertIn("Exporter en COCO-VID", export_qml)
-        self.assertIn("Exporter en CSV", export_qml)
+        # 29/11 (P13) : le bouton dit ce qu'on obtient, plus le nom du format.
+        self.assertIn("Exporter les images des poissons", export_qml)
+        self.assertIn("Exporter les images du suivi", export_qml)
+        self.assertIn("Exporter les tableaux", export_qml)
+        self.assertNotIn("Exporter en COCO", export_qml)
         self.assertNotIn('id: "fishial"', export_qml)
         self.assertIn("Bibliothèque Fishial locale", fishial_qml)
         self.assertIn("Ajouter à Fishial", fishial_qml)
@@ -2066,10 +2288,11 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
             import AquaMeasure
             Window {
                 width: 600; height: 800
-                MeasureRegistryPanel { anchors.fill: parent }
+                FishWorkflowPanel { anchors.fill: parent }
             }
         """)
-        button = window.findChild(QObject, "measureSelectedBoxButton")
+        button = self._visual_child(window.contentItem(), "measureSelectedBoxButton")
+        self.assertIsNotNone(button)
         box = {
             "x1": 10.0, "y1": 10.0, "x2": 50.0, "y2": 50.0,
             "track_id": 1, "cls_name": "fish", "conf": 0.9,
@@ -2093,7 +2316,7 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
         self.app.processEvents()
         self.assertFalse(button.property("actionable"))
         self.assertIsNone(fish._measure_target_box()[0])
-        self.assertIn("Cadre à ajouter", button.property("disabledReason"))
+        self.assertIn("sélectionnez le poisson", button.property("disabledReason"))
 
         data.selectBoxIndex(1)
         self.app.processEvents()
@@ -2146,11 +2369,24 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
                 return found
         return None
 
+    @staticmethod
+    def _visual_children(item, name):
+        """Tous les éléments visibles de ce nom (délégués de Repeater compris)."""
+        out = []
+        stack = [item]
+        while stack:
+            current = stack.pop()
+            if current.objectName() == name and current.isVisible():
+                out.append(current)
+            stack.extend(current.childItems())
+        return out
+
     def test_one_event_selector_marks_and_removes_an_isolated_point(self):
+        """Lot E1 : un instant sans piste est daté, et plusieurs bouchées sont
+        possibles sur le même poisson (l'ancien drapeau était unique)."""
         pecks, measure, data, ann_id, _track, point = self._prepare_fish_chain(72, with_track=False)
         self._select_registry_row(data, ann_id)
         data.loadEventTypes()
-        pecks.setTypeKey(point["key"])
         measure._frame_index = data.selectedFrameIndex
         measure.frameIndexChanged.emit()
         self.controller.currentPage = 4
@@ -2158,69 +2394,65 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
             import QtQuick
             import QtQuick.Window
             import AquaMeasure
-            Window { width: 700; height: 900
+            Window { width: 700; height: 1400
                 Row { anchors.fill: parent
                     FishWorkflowPanel { width: 300; height: parent.height }
                     CompactRegistryPanel { width: 380; height: parent.height }
                 }
             }
         """)
-        block = window.findChild(QQuickItem, "trackFollowBlock")
-        block.setProperty("followMode", 0)
-        block.setProperty("behaviorSpan", 0)
         self.app.processEvents()
-        button = window.findChild(QQuickItem, "observationEventButton")
-        self.assertTrue(button.property("visible"))
-        self.assertTrue(button.property("actionable"))
+        chip = self._visual_child(window.contentItem(), "instantChip_" + point["key"])
+        self.assertIsNotNone(chip)
+        self.assertTrue(chip.property("visible"))
+        self.assertTrue(chip.property("actionable"))
         self.assertIsNone(window.findChild(QObject, "registryBehaviorSelector"))
-        self.assertFalse(window.findChild(QQuickItem, "peckMarkButton").property("visible"))
-        QMetaObject.invokeMethod(button, "clicked")
+        QMetaObject.invokeMethod(chip, "clicked")
         self.app.processEvents()
-        self.assertIn(point["key"], data.selectedPointEventKeys)
+        first = data._current_abs_frame()
+        rows = data.selectedFishEvents
+        self.assertEqual([(r["key"], r["frameStart"]) for r in rows], [(point["key"], first)])
         self.assertEqual(data.selectedTrackDbId, "")
-        self.assertIn("Retirer", button.property("text"))
-        QMetaObject.invokeMethod(button, "clicked")
-        self.app.processEvents()
-        self.assertNotIn(point["key"], data.selectedPointEventKeys)
-        self.assertIn("Marquer", button.property("text"))
-        QMetaObject.invokeMethod(button, "clicked")
-        self.app.processEvents()
-        # La suppression depuis la liste reste possible après avoir avancé.
+        # Deuxième bouchée, deux images plus loin : deux événements datés.
         measure._frame_index += 2
         measure.frameIndexChanged.emit()
         self.app.processEvents()
-        remove = self._visual_child(window.contentItem(), "observationEventRemoveButton")
-        self.assertIsNotNone(remove)
-        QMetaObject.invokeMethod(remove, "clicked")
+        QMetaObject.invokeMethod(chip, "clicked")
         self.app.processEvents()
-        self.assertNotIn(point["key"], data.selectedPointEventKeys)
+        self.assertEqual([r["frameStart"] for r in data.selectedFishEvents], [first, first + 2])
+        # Le retrait depuis la liste datée : la croix, un clic (lot U).
+        panel = self._visual_child(window.contentItem(), "fishEventsPanel")
+        oldest = data.selectedFishEvents[0]
+        self.assertIsNone(self._visual_child(window.contentItem(), "fishEventConfirmRemove"))
+        QMetaObject.invokeMethod(panel, "removeEvent", Q_ARG("QVariant", oldest["eventId"]),
+                                        Q_ARG("QVariant", oldest["kind"]))
+        self.app.processEvents()
+        self.assertEqual([r["frameStart"] for r in data.selectedFishEvents], [first + 2])
 
     def test_old_intervals_remain_in_summary_without_an_interval_selector(self):
-        data = self.controller.data()
-        data._selected_ann_id = "historical-ann"
-        data._grazing.set_rows([{
-            "event_id": "history-1", "track_db_id": "history-track", "external_track_id": 7,
-            "frame_start_abs": 10, "frame_end_abs": 20,
-            "event_type": "grazing", "event_label": "Broutage",
-            "event_symbol": "◆", "event_color": "#f59e0b",
-        }])
-        data._remember_selected_row({"ann_id": "historical-ann", "track_id": "history-track"}, 0)
-        data.selectedAnnIdChanged.emit()
-        data.selectedEventsChanged.emit()
+        """Une durée posée sur la piste avant le lot E1 reste dans la liste
+        datée de la vraie fiche, sans l'ancien sélecteur d'intervalle."""
+        import fish_annotate as fa
+
+        _pecks, _measure, data, ann_id, track_id, _type = self._prepare_fish_chain(73)
+        event_id = fa.add_grazing_interval(track_id, 10, 20, frame_ref="absolute")
+        self.addCleanup(lambda: fa.delete_grazing_interval(event_id))
+        self._select_registry_row(data, ann_id)
         window = self._create_window("""
             import QtQuick
             import QtQuick.Window
             import AquaMeasure
             Window { width: 380; height: 900
-                MeasureRegistryPanel { anchors.fill: parent; compact: true }
+                FishWorkflowPanel { anchors.fill: parent }
             }
         """)
-        self.assertIn("Broutage", self._visual_child(window.contentItem(), "observationEventLabel").property("text"))
+        QTest.qWait(100)
+        labels = [str(row.property("modelData")["label"]) for row in self._visual_children(
+            window.contentItem(), "fishEventRow")]
+        self.assertIn("Broutage", labels)
         for name in ("behaviorBlock", "registryIntervalNoticeLabel", "registryBehaviorSelector",
                      "registryIntervalStartButton", "registryIntervalFinishButton"):
             self.assertIsNone(window.findChild(QObject, name))
-        data._grazing.set_rows([])
-        data.clearSelection()
 
     def _prepare_peck_fixture(self, external_id: int):
         """Vidéo, piste suivie et type ponctuel dans la base du harnais.
@@ -2334,13 +2566,19 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
         return pecks, measure, track_id, point_type
 
     def test_peck_panel_counts_markers_and_timeline_draws_them(self):
-        pecks, measure, track_id, _type = self._prepare_peck_fixture(41)
-        pecks.selectTrack(track_id)
+        """La frise sous les vidéos montre les événements du poisson ouvert,
+        lus à la même source que la fiche (lot E1) ; la plage de sa piste
+        reste teintée."""
+        pecks, measure, data, ann_id, track_id, _type = self._prepare_fish_chain(41)
+        self._select_registry_row(data, ann_id)
+        self.assertEqual(pecks.selectedTrackId, track_id)    # calée par la fiche
         for frame in (5, 12, 20):
             measure._frame_index = frame
             measure.frameIndexChanged.emit()
             self.assertTrue(pecks.markAtCurrentFrame())
         self.assertEqual(pecks.markerCount, 3)
+        self.app.processEvents()
+        QTest.qWait(20)
 
         window = self._create_window("""
             import QtQuick
@@ -2353,34 +2591,31 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
         """)
         self.app.processEvents()
 
-        badge = window.findChild(QObject, "recordedEventCount")
-        self.assertIsNotNone(badge)
-        self.assertIn("3", badge.property("text"))
-
-        strip = window.findChild(QObject, "measurePeckStrip")
-        self.assertIsNotNone(strip)
-        self.assertTrue(strip.property("visible"))
-        # Les délégués d'un Repeater ne sont pas des enfants QObject de la
-        # barre : seul l'arbre visuel les rattache. findChildren les rate.
-        drawn = []
-
-        def collect_markers(item):
-            for child in item.childItems():
-                if child.objectName() == "peckMarker":
-                    drawn.append(child)
-                collect_markers(child)
-
-        collect_markers(strip)
-        self.assertEqual(len(drawn), 3)
-        self.assertEqual(
-            sorted(int(item.property("markerFrame")) for item in drawn),
-            [5, 12, 20],
-        )
-        # La plage de la piste est teintée : sans elle, trouver le poisson sur
-        # une vidéo longue relèverait du hasard.
-        band = window.findChild(QObject, "peckRangeBand")
-        self.assertIsNotNone(band)
-        self.assertTrue(band.property("visible"))
+        # Lot U : la frise « Ce poisson » à part, son résumé et sa légende
+        # ont disparu ; les événements du poisson choisi sont sur la piste de
+        # la barre de lecture, au-dessus du curseur.
+        for gone in ("measureStripSummary", "measurePeckStrip", "peckRangeBand"):
+            self.assertIsNone(window.findChild(QObject, gone), gone)
+        self.assertEqual(data.selectedFishEventTotal, 3)
+        QTest.qWait(150)
+        lane = window.findChild(QQuickItem, "transportLane")
+        self.assertIsNotNone(lane)
+        self.assertTrue(lane.isVisible())
+        events = [child for child in lane.childItems() if child.objectName() == "transportLaneEvent"]
+        instants = [item for item in events if not item.property("span")]
+        self.assertEqual(sorted(int(item.property("modelData")["start"]) for item in instants), [5, 12, 20])
+        slider = window.findChild(QQuickItem, "transportScrubSlider")
+        handle = slider.property("handle")
+        self.assertLessEqual(lane.y() + lane.height(), handle.y() + 0.5, "la piste est au-dessus du rail")
+        # Le trajet du poisson, sans durée typée : une barre sur la piste,
+        # de sa première à sa dernière image.
+        spans = [item for item in events if item.property("span")]
+        bare = [row for row in data.selectedFishEvents if row["state"] == "trajet"]
+        self.assertEqual(len(bare), 1)
+        self.assertEqual(len(spans), 1)
+        self.assertEqual(int(spans[0].property("modelData")["start"]),
+                         measure.alignedIndexFromLeftAbs(bare[0]["frameStart"]))
+        self.assertGreater(spans[0].width(), instants[0].width())
 
     def test_tracking_strip_wheel_anchors_mouse_and_keeps_marker_clicks(self):
         window = self._create_window("""
@@ -2527,9 +2762,14 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
         self.assertEqual(pecks.markerCount, 2)
 
     def test_peck_shortcut_marks_and_shift_removes_on_the_measure_page(self):
-        pecks, measure, track_id, point_type = self._prepare_peck_fixture(42)
+        """La lettre d'un type vise le poisson ouvert ; sans poisson ouvert,
+        elle ne pose rien et le dit (lot E1 : plus de marquage armé après
+        « Fermer la fiche »)."""
+        pecks, measure, data, ann_id, track_id, point_type = self._prepare_fish_chain(42)
         self.assertEqual(point_type["scope"], "instant")
-        pecks.selectTrack(track_id)
+        data.loadEventTypes()
+        data.clearSelection()
+        self.app.processEvents()
         measure._frame_index = 9
         measure.frameIndexChanged.emit()
         self.controller.currentPage = 4
@@ -2545,10 +2785,20 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
         """)
         self.app.processEvents()
 
-        hint = window.findChild(QObject, "transportKeysHint")
+        hint = window.findChild(QObject, "transportKeysHelp")
         self.assertIsNotNone(hint)
         self.assertIn("B : Bouchée", hint.property("text"))
 
+        # Aucun poisson ouvert : rien n'est posé, la page le dit.
+        QTest.keyClick(window, Qt.Key_B)
+        self.assertEqual(pecks.markerCount, 0)
+        self.assertFalse(pecks.armed)
+        self.assertEqual(data.statusText, "Choisissez d'abord un poisson")
+
+        self._select_registry_row(data, ann_id)
+        measure._frame_index = 9
+        measure.frameIndexChanged.emit()
+        self.app.processEvents()
         QTest.keyClick(window, Qt.Key_B)
         self.assertEqual(pecks.markerCount, 1)
         self.assertEqual(pecks.markers[0]["frameAbs"], 9)
@@ -2662,135 +2912,124 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
 
     def test_registry_event_text_updates_after_mark_and_delete(self):
         pecks, measure, data, ann_id, track_id, kind = self._prepare_fish_chain(81)
+        # Le registre réel de la page Mesure (cartes du panneau latéral).
         window = self._create_window("""
             import QtQuick
             import QtQuick.Window
             import AquaMeasure
             Window { width: 620; height: 900
-                MeasureRegistryPanel { anchors.fill: parent; compact: true }
+                CompactRegistryPanel { anchors.fill: parent }
             }
         """)
-        def event_labels():
-            found = []
-            def walk(item):
-                for child in item.childItems():
-                    if child.objectName() == "registryEventText" and child.isVisible():
-                        found.append(child)
-                    walk(child)
-            walk(window.contentItem())
-            return found
+
+        def fish_badges():
+            """Textes des logos d'événements de la carte qui porte le suivi."""
+            for flow in self._visual_children(window.contentItem(), "compactRegistryEvents"):
+                texts = [str(t.property("text")) for t in self._visual_children(flow, "")
+                         if t.metaObject().className().startswith("QQuickText")]
+                if "Suivi" in texts:
+                    return flow, texts
+            return None, []
+
         for frame in (5, 12, 20):
             measure._frame_index = frame
             measure.frameIndexChanged.emit()
             self.assertTrue(pecks.markAtCurrentFrame(), pecks.statusText)
         self.app.processEvents()
-        label = next(item for item in event_labels() if "× 3" in item.property("text"))
-        self.assertIn("Suivi × 1", label.property("text"))
-        self.assertGreaterEqual(label.parentItem().height(), label.implicitHeight())
+        QTest.qWait(50)
+        flow, texts = fish_badges()
+        self.assertIsNotNone(flow, "carte du poisson suivi")
+        self.assertTrue(any(text.endswith(" 3") for text in texts), texts)
+        self.assertIn("Suivi", texts)
         for width in (380, 300):
             window.setWidth(width)
             self.app.processEvents()
-            label = next(item for item in event_labels() if "× 3" in item.property("text"))
-            self.assertGreaterEqual(label.width(), 88)
-            self.assertGreaterEqual(label.parentItem().height(), label.implicitHeight())
+            QTest.qWait(50)
+            flow, texts = fish_badges()
+            self.assertTrue(any(text.endswith(" 3") for text in texts), (width, texts))
+            # Chaque logo tient dans la carte : rien ne sort à droite.
+            for badge in flow.childItems():
+                if badge.isVisible() and badge.width() > 0:
+                    self.assertLessEqual(badge.x() + badge.width(), flow.width() + 1, width)
         pecks.removeMarker(pecks.markers[0]["eventId"])
         self.app.processEvents()
-        texts = [item.property("text") for item in event_labels()]
-        self.assertTrue(any("× 2" in text for text in texts), texts)
-        self.assertFalse(any("× 3" in text for text in texts), texts)
+        QTest.qWait(50)
+        _flow, texts = fish_badges()
+        self.assertTrue(any(text.endswith(" 2") for text in texts), texts)
+        self.assertFalse(any(text.endswith(" 3") for text in texts), texts)
 
-    def test_progress_banner_shows_the_four_milestones_of_the_fish(self):
-        """« À la fin on obtient un poisson : sa taxonomie, sa taille, son
-        tracking et ses broutes. » Le bandeau doit le dire d'un coup d'œil.
-        """
-        pecks, measure, data, ann_id, track_id, _type = self._prepare_fish_chain(51)
-        for frame in (5, 12, 20):
+    def test_reset_identification_link_sits_with_save_without_species(self):
+        """« Remettre à identifier » : un geste rare de la fiche (lot U : au
+        menu « … » de l'en-tête), qui défait l'identification d'un clic et
+        garde la longueur et les bouchées."""
+        pecks, measure, data, ann_id, _track, _type = self._prepare_fish_chain(74)
+        for frame in (5, 12):
             measure._frame_index = frame
             measure.frameIndexChanged.emit()
             self.assertTrue(pecks.markAtCurrentFrame(), pecks.statusText)
-        self.assertEqual(pecks.markerCount, 3)
         self._select_registry_row(data, ann_id)
-
         window = self._create_window("""
             import QtQuick
             import QtQuick.Window
             import AquaMeasure
-            Window { width: 380; height: 900
-                MeasureRegistryPanel { anchors.fill: parent; compact: true }
+            Window { width: 420; height: 1400
+                FishWorkflowPanel { anchors.fill: parent }
             }
         """)
-        banner = window.findChild(QObject, "fishProgressBanner")
-        self.assertIsNotNone(banner)
-        self.assertTrue(banner.property("visible"))
+        QTest.qWait(100)
+        panel = window.findChild(QObject, "fishWorkflowPanel")
+        root = window.contentItem()
+        button = window.findChild(QObject, "resetIdentificationButton")
+        without = self._visual_child(root, "saveWithoutSpeciesButton")
+        self.assertIsNotNone(button)
+        self.assertIsNotNone(without)
+        # Lot U : le geste est rangé avec les gestes rares du poisson
+        # enregistré (« Supprimer ce poisson »), au menu « … » de l'en-tête.
+        self.assertIsNone(self._visual_child(root, "fishRareLinks"))
+        delete = window.findChild(QObject, "deleteObservationButton")
+        self.assertFalse(button.isVisible(), "menu fermé")
+        more = self._visual_child(root, "fishMoreButton")
+        self.assertTrue(more.isVisible())
+        events = self._visual_child(root, "fishEventsPanel")
+        self.assertLess(more.mapToScene(QPointF(0, more.height())).y(),
+                        events.mapToScene(QPointF(0, 0)).y(), "dans l'en-tête, au-dessus des comportements")
+        centre = more.mapToScene(QPointF(more.width() / 2, more.height() / 2))
+        QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, QPoint(round(centre.x()), round(centre.y())))
+        QTest.qWait(250)
+        self.assertTrue(button.isVisible(), "menu ouvert")
+        self.assertTrue(delete.isVisible())
+        self.assertIs(button.parentItem(), delete.parentItem(), "avec les gestes rares")
+        self.assertTrue(button.property("enabled"))
+        self.assertEqual(button.property("text"), "Remettre à identifier")
+        self.assertNotEqual(panel.property("fieldDisplay"), "")
+        self.assertFalse(panel.property("modified"))
 
-        # Les délégués d'un Repeater ne sont pas des enfants QObject du
-        # bandeau : seul l'arbre visuel les rattache.
-        pills = {}
-
-        def collect(item):
-            for child in item.childItems():
-                if child.objectName().startswith("banner"):
-                    pills[child.objectName()] = child
-                collect(child)
-
-        collect(banner)
-        self.assertEqual(
-            sorted(pills),
-            ["bannerLength", "bannerPecks", "bannerTaxon", "bannerTrack"],
-        )
-        for name, pill in pills.items():
-            self.assertTrue(pill.isVisible(), name)
-            self.assertGreater(pill.width(), 0.0, name)
-
-        self.assertTrue(banner.property("taxonDone"))
-        self.assertIn("Acanthuridae", banner.property("taxonText"))
-        self.assertEqual(banner.property("lengthText"), "154.2 mm")
-        self.assertEqual(banner.property("trackText"), "Piste #51")
-        self.assertEqual(banner.property("peckText"), "3 bouchée(s)")
-
-        # Retirer une bouchée doit se voir sur le bandeau sans reselectionner.
-        pecks.removeMarker(pecks.markers[0]["eventId"])
-        self.app.processEvents()
-        self.assertEqual(banner.property("peckText"), "2 bouchée(s)")
-
-    def test_progress_banner_shows_short_paths_without_calling_them_gaps(self):
-        """Mesurer et s'arrêter là est un parcours légitime : jalons éteints,
-        aucune alerte, aucun libellé qui réclame la suite.
-        """
-        _pecks, _measure, data, ann_id, _track, _type = self._prepare_fish_chain(
-            52, with_track=False,
-        )
-        self._select_registry_row(data, ann_id)
-
-        window = self._create_window("""
-            import QtQuick
-            import QtQuick.Window
-            import AquaMeasure
-            Window { width: 300; height: 900
-                MeasureRegistryPanel { anchors.fill: parent; compact: true }
-            }
-        """)
-        banner = window.findChild(QObject, "fishProgressBanner")
-        self.assertIsNotNone(banner)
-        self.assertTrue(banner.property("visible"))
-        self.assertTrue(banner.property("taxonDone"))
-        self.assertIn("Acanthuridae", banner.property("taxonText"))
-        self.assertEqual(banner.property("lengthText"), "154.2 mm")
-        self.assertEqual(banner.property("trackText"), "Piste -")
-        self.assertEqual(banner.property("peckText"), "Bouchées -")
-        self.assertFalse(banner.property("trackDone"))
-
-        # Aucun poisson désigné : le bandeau disparaît au lieu d'afficher
-        # quatre jalons vides dans un volet qui manque de hauteur.
-        data.clearSelection()
-        self.app.processEvents()
-        self.assertFalse(banner.property("hasFish"))
-        self.assertFalse(banner.property("visible"))
+        centre = button.mapToScene(QPointF(button.width() / 2, button.height() / 2))
+        QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier,
+                         QPoint(round(centre.x()), round(centre.y())))
+        QTest.qWait(100)
+        row = data.registry.row_at(data._registry_index_by_ann_id(ann_id))
+        self.assertEqual(row["identification_status"], "unreviewed")
+        self.assertEqual(row.get("family") or "", "")
+        self.assertAlmostEqual(row["measurement_mm"], 154.2)
+        self.assertEqual(sum(e["count"] for e in row["event_tally"]), 2)
+        self.assertEqual(data.selectedAnnId, ann_id, "la fiche reste ouverte sur ce poisson")
+        self.assertEqual(panel.property("fieldDisplay"), "", "non identifié : le champ est vide")
+        # Rien n'est « modifié, à enregistrer » après le geste.
+        self.assertFalse(panel.property("modified"))
+        self.assertEqual(self._visual_child(root, "fishStateText").property("text"), "Enregistré")
+        self.assertFalse(panel.property("canResetIdentification"))
+        self.assertFalse(button.isVisible())
 
     def test_peck_block_targets_the_track_of_the_selected_fish(self):
-        """Plus rien à choisir : la piste du poisson est visée d'office."""
+        """Plus rien à choisir : la piste du poisson est visée d'office, sans
+        bloc à ouvrir (lot E1 : le calage est fait par le contrôleur)."""
         pecks, measure, data, ann_id, track_id, _type = self._prepare_fish_chain(53)
         pecks.clearSelection()
+        measure._frame_index = 7
+        measure.frameIndexChanged.emit()
+        data.clearSelection()
+        self._select_registry_row(data, ann_id)
         measure._frame_index = 7
         measure.frameIndexChanged.emit()
         self.app.processEvents()
@@ -2800,47 +3039,24 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
             import QtQuick.Window
             import AquaMeasure
             Window { width: 380; height: 900
-                FishFollowPanel { anchors.fill: parent; compact: true }
+                FishWorkflowPanel { anchors.fill: parent }
             }
         """)
         self.app.processEvents()
         self.assertEqual(pecks.selectedTrackId, track_id)
         self.assertTrue(pecks.armed)
-        # Le calage ne doit pas déplacer la vidéo : choisir une ligne du
-        # registre a déjà positionné l'image sur l'observation.
+        # Le calage ne doit pas déplacer la vidéo.
         self.assertEqual(measure.frameIndex, 7)
-
-        track_list = window.findChild(QObject, "peckTrackList")
-        fish_track = window.findChild(QObject, "peckFishTrackLabel")
-        no_track = window.findChild(QObject, "peckNoFishTrackLabel")
-        for widget in (track_list, fish_track, no_track):
-            self.assertIsNotNone(widget)
-        self.assertFalse(track_list.property("visible"))
-        self.assertTrue(fish_track.property("visible"))
-        self.assertIn("Piste #53", fish_track.property("text"))
-        self.assertFalse(no_track.property("visible"))
-
-        # Un poisson sans piste désarme le bloc : sinon un raccourci clavier
-        # poserait la bouchée sur la piste du poisson précédent.
-        import fish_annotate as fa
-
-        bare = fa.add_observation(
-            str(measure.leftVideo),
-            11,
-            {"x1": 10.0, "y1": 10.0, "x2": 40.0, "y2": 40.0},
-            source="manual",
-            frame_ref="absolute",
-        )
-        self.addCleanup(lambda: fa.delete_observation(bare["ann_id"]))
-        self._select_registry_row(data, bare["ann_id"])
-        self.assertEqual(pecks.selectedTrackId, "")
-        self.assertFalse(pecks.armed)
-        window.findChild(QObject, "trackFollowBlock").setProperty("followMode", 0)
+        # Lot U : plus de ligne « Trajet enregistré : piste n° » ; la fiche
+        # connaît le trajet (menu « … », « Détacher le trajet »).
+        self.assertIsNone(window.findChild(QObject, "trackFollowDoneLabel"))
+        panel = window.findChild(QObject, "fishWorkflowPanel")
+        self.assertTrue(panel.property("canDetach"))
+        self.assertEqual(window.findChild(QObject, "trackDetachButton").property("text"), "Détacher le trajet")
+        # Fiche refermée : la piste n'est plus armée.
+        data.clearSelection()
         self.app.processEvents()
-        self.assertTrue(no_track.property("visible"))
-        self.assertIn("Image de l’observation", no_track.property("text"))
-        self.assertFalse(fish_track.property("visible"))
-        self.assertFalse(track_list.property("visible"))
+        self.assertFalse(pecks.armed)
 
     def test_track_follow_is_the_only_tracking_gesture_of_the_panel(self):
         """Un seul cycle, une seule paire de boutons, une annulation qui marche."""
@@ -2850,14 +3066,19 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
         fish = self.controller.fish()
         fish._set_busy(False)
         fish.cancelGrazingAnalysis()
-        # « In » ramène l'affichage sur l'image du poisson ; la détection
-        # automatique à la pause s'arme alors sur un minuteur de 350 ms et
-        # rend le contrôleur occupé au milieu des assertions. Le geste
-        # n'en dépend pas : on la coupe pour ce test.
+        # La détection automatique à la pause s'arme sur un minuteur de
+        # 350 ms et rend le contrôleur occupé au milieu des assertions. Le
+        # geste n'en dépend pas : on la coupe pour ce test.
         previous_auto = fish.autoOnPause
         fish.autoOnPause = False
         fish._auto_detect_timer.stop()
         self.addCleanup(setattr, fish, "autoOnPause", previous_auto)
+        # Le cycle se joue sur un poste où le suivi est possible (modèle YOLO
+        # installé) ; sans modèle, « Début » est grisé avec sa raison
+        # (test_mesure_finitions_2026_11).
+        with patch("fish_track.is_available", return_value=True):
+            fish.refreshTrackingAvailability()
+        self.addCleanup(fish.refreshTrackingAvailability)
         self._select_registry_row(data, ann_id)
 
         window = self._create_window("""
@@ -2865,95 +3086,122 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
             import QtQuick.Window
             import AquaMeasure
             Window { width: 380; height: 900
-                FishFollowPanel { anchors.fill: parent; compact: true }
+                FishWorkflowPanel { anchors.fill: parent }
             }
         """)
-        block = window.findChild(QObject, "trackFollowBlock")
-        in_btn = window.findChild(QObject, "trackFollowInButton")
-        out_btn = window.findChild(QObject, "trackFollowOutButton")
-        cancel = window.findChild(QObject, "trackFollowCancelButton")
-        for widget in (block, in_btn, out_btn, cancel):
-            self.assertIsNotNone(widget)
-        # Le doublon « Début / Fin et analyser » n'est plus dans le panneau :
-        # c'est ce qui obligeait à inventer une broute pour avoir une piste.
-        self.assertIsNone(
-            window.findChild(QObject, "registryIntervalStartButton"),
-        )
-        self.assertIsNone(
-            window.findChild(QObject, "registryIntervalFinishButton"),
-        )
-
-        self.assertTrue(block.property("visible"))
-        self.assertTrue(in_btn.property("actionable"))
-        self.assertFalse(out_btn.property("actionable"))
-        self.assertIn(
-            "Début (In)", out_btn.property("disabledReason"),
-        )
-        self.assertFalse(cancel.property("visible"))
-
-        fish.beginTrackFollow()
+        self.controller.currentPage = 4
+        data.loadEventTypes()
         self.app.processEvents()
-        self.assertTrue(fish.trackFollowStartMarked)
-        self.assertTrue(fish.trackFollowActive)
+        root = window.contentItem()
+        events = self._visual_child(root, "fishEventsPanel")
+        chip = self._visual_child(root, "followChip_grazing")
+        abandon = self._visual_child(root, "followAbandonButton")
+        for widget in (events, chip, abandon):
+            self.assertIsNotNone(widget)
+        # Lot U : une seule puce par type ; ni « Début », ni « Fin », ni
+        # second bouton. Le doublon « Début / Fin et analyser » reste absent.
+        for gone in ("trackFollowBlock", "trackFollowInButton", "trackFollowOutButton",
+                     "trackFollowCancelButton", "registryIntervalStartButton",
+                     "registryIntervalFinishButton"):
+            self.assertIsNone(window.findChild(QObject, gone), gone)
+
+        self.assertTrue(events.isVisible())
+        self.assertTrue(chip.property("actionable"))
+        self.assertFalse(chip.property("live"))
+        self.assertFalse(abandon.isVisible())
+
+        # R-DÉPART (lot X, 17/12 au soir) : hors de l'image du poisson, sans
+        # cadre de lui, la puce ouvre le suivi quand même (la durée s'écrira
+        # sans trajet) ; aucune alerte, pas de retour automatique à son image.
+        # Clic sur sa ligne du registre : la vidéo va à son image, son cadre
+        # d'enregistrement s'y affiche.
+        data.focusSelectedObservation()
+        self.app.processEvents()
+        home = int(measure.frameIndex)
+        self.assertTrue(fish.focusBox.get("valid"))
+        self.assertEqual(int(fish.focusBox.get("frame")), home)
+        measure._frame_index = home + 3
+        measure.frameIndexChanged.emit()
+        self.app.processEvents()
+        QMetaObject.invokeMethod(chip, "clicked")
+        self.app.processEvents()
+        self.assertEqual(fish.followState, "ouvert")
+        self.assertEqual(int(measure.frameIndex), home + 3, "la vidéo ne bouge pas")
+        alert = self._visual_child(root, "followAlert")
+        self.assertFalse(alert.isVisible())
+        self.assertTrue(abandon.isVisible())
+        QMetaObject.invokeMethod(abandon, "clicked")
+        self.app.processEvents()
+        self.assertEqual(fish.followState, "")
+        self.assertFalse(abandon.isVisible())
+        # Retour à son image, par sa ligne du registre.
+        data.focusSelectedObservation()
+        self.app.processEvents()
+        self.assertEqual(int(measure.frameIndex), home)
+
+        # Sur son image, la puce ouvre le suivi (le vrai contrôleur) et
+        # devient l'arrêt.
+        QMetaObject.invokeMethod(chip, "clicked")
+        self.app.processEvents()
+        self.assertEqual(fish.followState, "ouvert", fish.grazingWorkflowMessage)
+        self.assertEqual((fish.followKey, fish.followAnnId), ("grazing", ann_id))
         self.assertTrue(
-            out_btn.property("actionable"),
+            chip.property("live"),
             f"busy={fish.busy} état={fish.grazingWorkflowState}",
         )
-        self.assertFalse(in_btn.property("actionable"))
-        # « Annuler le suivi » doit rester atteignable : c'est la seule sortie
-        # une fois le In posé.
-        self.assertTrue(cancel.property("visible"))
+        self.assertTrue(chip.property("actionable"), "la même puce arrête")
+        # « Abandonner » doit rester atteignable : c'est la seule sortie sans
+        # écriture une fois le début posé.
+        self.assertTrue(abandon.isVisible())
 
-        fish.cancelGrazingAnalysis()
+        QMetaObject.invokeMethod(abandon, "clicked")
         self.app.processEvents()
-        self.assertFalse(fish.trackFollowActive)
-        self.assertFalse(cancel.property("visible"))
-        self.assertTrue(in_btn.property("actionable"))
+        self.assertEqual(fish.followState, "")
+        self.assertFalse(abandon.isVisible())
+        self.assertFalse(chip.property("live"))
+        self.assertTrue(chip.property("actionable"))
 
-        # Sans poisson enregistré, le bloc disparaît : le suivi se rattache à
-        # une fiche, il n'a rien à faire sur un cadre nu.
+        # Sans poisson enregistré, les gestes disparaissent : le suivi se
+        # rattache à une fiche, il n'a rien à faire sur un cadre nu.
         data.clearSelection()
         self.app.processEvents()
-        self.assertFalse(block.property("visible"))
+        self.assertFalse(events.isVisible())
 
     def test_follow_and_track_points_share_one_section(self):
+        """Les gestes d'événement et de suivi vivent une seule fois, dans la
+        fiche, jamais dans le registre (lot E1 : trois gestes indépendants)."""
         pecks, measure, data, ann_id, track_id, point = self._prepare_fish_chain(73)
         self._select_registry_row(data, ann_id)
-        pecks.setTypeKey(point["key"])
+        data.loadEventTypes()
         self.controller.currentPage = 4
         window = self._create_window("""
             import QtQuick
             import QtQuick.Window
             import AquaMeasure
-            Window { width: 820; height: 900
+            Window { width: 820; height: 1400
                 Row { anchors.fill: parent
                     FishWorkflowPanel { width: 420; height: parent.height }
                     CompactRegistryPanel { width: 380; height: parent.height }
                 }
             }
         """)
+        self.app.processEvents()
         registry = window.findChild(QObject, "compactRegistryPanel")
-        for name in ("trackFollowInButton", "peckTypeSelector", "peckMarkButton"):
-            self.assertIsNone(registry.findChild(QObject, name))
-        self.assertIsNone(registry.findChild(QObject, "peckMarkerList"))
-        self.assertIsNotNone(window.findChild(QObject, "peckMarkerList"))
-        block = window.findChild(QQuickItem, "trackFollowBlock")
-        marker = window.findChild(QQuickItem, "peckMarkButton")
+        for name in ("gestureFollow", "fishEventsPanel", "fishEventList", "gestureInstant"):
+            self.assertIsNone(registry.findChild(QObject, name), name)
+            self.assertEqual(len(window.findChildren(QObject, name)), 1, name)
         self.assertIsNone(window.findChild(QObject, "contextTrackFollowInButton"))
-        self.assertEqual(len(window.findChildren(QObject, "trackFollowInButton")), 1)
-        self.assertEqual(len(window.findChildren(QObject, "peckTypeSelector")), 1)
-        self.assertFalse(window.findChild(QQuickItem, "observationEventButton").property("visible"))
-        self.assertTrue(marker.property("visible"))
-        parent = marker.parentItem()
-        while parent is not None and parent is not block:
-            parent = parent.parentItem()
-        self.assertIs(parent, block)
+        panel = window.findChild(QQuickItem, "fishEventsPanel")
+        chip = self._visual_child(panel, "instantChip_" + point["key"])
+        self.assertIsNotNone(chip)
+        self.assertTrue(chip.property("visible"))
         measure._frame_index = 12
         measure.frameIndexChanged.emit()
-        QMetaObject.invokeMethod(marker, "clicked")
+        QMetaObject.invokeMethod(chip, "clicked")
         self.app.processEvents()
         self.assertEqual(pecks.markerCount, 1)
         self.assertEqual(data.selectedTrackDbId, track_id)
+        self.assertEqual(data.selectedFishEventTotal, 1)
 
     def test_registry_panel_never_overflows_at_380_nor_at_300(self):
         """Le volet fait 380 px, 300 px replié : rien ne doit en sortir.
@@ -3015,24 +3263,29 @@ class MeasureQmlRuntimeTest(unittest.TestCase):
             walk(panel, 0.0, "")
             return out
 
+        # Les deux volets réels de la page Mesure : la fiche du poisson et le
+        # registre en cartes (le panneau mort qui les réunissait est retiré).
         for width in (380, 300):
-            window = self._create_window("""
-                import QtQuick
-                import QtQuick.Window
-                import AquaMeasure
-                Window { width: %d; height: 820
-                    MeasureRegistryPanel { anchors.fill: parent; compact: true }
-                }
-            """ % width)
-            self.app.processEvents()
-            QTest.qWait(60)
-            panel = window.findChild(QQuickItem, "measureRegistryPanel")
-            self.assertIsNotNone(panel)
-            self.assertEqual(int(panel.width()), width)
-            banner = window.findChild(QObject, "fishProgressBanner")
-            self.assertTrue(banner.property("visible"))
-            self.maxDiff = None
-            self.assertEqual(overflowing(panel), [], f"débordement à {width} px")
+            for component, name in (("FishWorkflowPanel", "fishWorkflowPanel"),
+                                    ("CompactRegistryPanel", "compactRegistryPanel")):
+                window = self._create_window("""
+                    import QtQuick
+                    import QtQuick.Window
+                    import AquaMeasure
+                    Window { width: %d; height: 820
+                        %s { anchors.fill: parent }
+                    }
+                """ % (width, component))
+                self.app.processEvents()
+                QTest.qWait(60)
+                panel = window.findChild(QQuickItem, name)
+                self.assertIsNotNone(panel)
+                self.assertEqual(int(panel.width()), width)
+                if component == "FishWorkflowPanel":
+                    self.assertTrue(panel.property("hasFish"))
+                self.maxDiff = None
+                self.assertEqual(overflowing(panel), [], f"{component} déborde à {width} px")
+                window.close()
 
 
 if __name__ == "__main__":

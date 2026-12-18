@@ -80,6 +80,83 @@ def load_madagascar_taxonomy(path: Path | None = None) -> list[dict[str, str | N
     return records
 
 
+_REFERENCE_NAMES: dict[str, dict[str, str]] | None = None
+
+
+def madagascar_reference_names() -> dict[str, dict[str, str]]:
+    """Ce que la liste de Madagascar sait de chaque nom latin, lu une fois.
+
+    Clé : le nom latin en minuscules (espèce, genre ou famille). Valeur :
+    `language` (« fr », « en » ou « ») et `common_name`, le nom commun de la
+    liste. Un genre ou une famille n'y a pas de nom commun. Sert à proposer
+    d'abord les espèces de Madagascar, par leur nom français.
+    """
+    global _REFERENCE_NAMES
+    if _REFERENCE_NAMES is None:
+        names: dict[str, dict[str, str]] = {}
+        if REFERENCE_PATH.is_file():
+            payload = json.loads(REFERENCE_PATH.read_text(encoding="utf-8"))
+            for raw in payload.get("records") or []:
+                if not isinstance(raw, dict):
+                    continue
+                for rank in ("family", "genus"):
+                    key = _clean(raw.get(rank)).casefold()
+                    if key:
+                        names.setdefault(key, {"language": "", "common_name": ""})
+                key = _clean(raw.get("scientific_name")).casefold()
+                if key:
+                    names[key] = {
+                        "language": _clean(raw.get("common_name_language")).casefold(),
+                        "common_name": _clean(raw.get("common_name")),
+                    }
+        _REFERENCE_NAMES = names
+    return _REFERENCE_NAMES
+
+
+_REFERENCE_RANKS: tuple[set[str], dict[str, str], set[str]] | None = None
+
+
+def _reference_ranks() -> tuple[set[str], dict[str, str], set[str]]:
+    """Espèces, genres (vers leur famille) et familles de la liste, lus une fois."""
+    global _REFERENCE_RANKS
+    if _REFERENCE_RANKS is None:
+        records = load_madagascar_taxonomy()
+        _REFERENCE_RANKS = (
+            {str(r["scientific_name"]).casefold() for r in records},
+            {str(r["genus"]).casefold(): str(r["family"]) for r in records},
+            {str(r["family"]).casefold() for r in records},
+        )
+    return _REFERENCE_RANKS
+
+
+def madagascar_proposal(family: str, genus: str, species: str) -> tuple[str, str, str] | None:
+    """La seule règle des propositions de l'IA : la liste de référence.
+
+    Une espèce de la liste est gardée. Une espèce hors liste remonte à son
+    genre s'il est dans la liste, sinon à sa famille si elle y est ; sinon la
+    proposition est écartée (None). Le genre manquant se lit dans le premier
+    mot du nom ; un nom seul peut aussi être un genre ou une famille. Rend
+    (famille, genre, espèce), rangs fins vides quand la proposition remonte.
+    La recherche manuelle n'y passe pas : elle garde tout. Sans liste de
+    référence installée, rien n'est trié.
+    """
+    species_set, genus_family, family_set = _reference_ranks()
+    family, genus, species = _clean(family), _clean(genus), _clean(species)
+    if not species_set:
+        return family, genus, species
+    first = species.split(" ")[0] if species else ""
+    genus = genus or first
+    listed_family = genus_family.get(genus.casefold(), "")
+    if species and species.casefold() in species_set:
+        return listed_family or family, genus, species
+    if listed_family:
+        return listed_family, genus, ""
+    family = family or first
+    if family and family.casefold() in family_set:
+        return family, "", ""
+    return None
+
+
 def _new_id(prefix: str, scientific_name: str, used_ids: set[str]) -> str:
     base = f"taxon-{prefix}-madagascar-{_slug(scientific_name)}"
     candidate = base
@@ -215,5 +292,7 @@ def sync_madagascar_taxonomy(
 __all__ = [
     "REFERENCE_PATH",
     "load_madagascar_taxonomy",
+    "madagascar_proposal",
+    "madagascar_reference_names",
     "sync_madagascar_taxonomy",
 ]

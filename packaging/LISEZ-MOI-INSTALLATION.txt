@@ -1,4 +1,4 @@
-AQUAMEASURE 2026.09.24 | INSTALLATION WINDOWS
+AQUAMEASURE 2026.12.18 | INSTALLATION WINDOWS
 
 Lancez AquaMeasure-Setup-20260924.exe et suivez l'assistant.
 L'application s'installe par défaut dans :

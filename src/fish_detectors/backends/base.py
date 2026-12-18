@@ -106,9 +106,15 @@ class DetectorBackend(ABC):
         except Exception:
             return "cpu"
         try:
-            return "cuda" if torch.cuda.is_available() else "cpu"
+            device = "cuda" if torch.cuda.is_available() else "cpu"
         except Exception:
-            return "cpu"
+            device = "cpu"
+        if device == "cpu":
+            # Poste sans carte graphique : fils PyTorch bornés (voir cpu.py).
+            from fish_detectors.cpu import configure_torch_for_cpu
+
+            configure_torch_for_cpu()
+        return device
 
 
 _BACKENDS: dict[str, type[DetectorBackend]] = {}

@@ -5,7 +5,6 @@ from __future__ import annotations
 from collections import Counter
 from datetime import datetime
 import hashlib
-import io
 import json
 from pathlib import Path, PurePosixPath
 import tempfile
@@ -42,13 +41,17 @@ def _file_sha(path: Path) -> str:
 
 
 def _validate_image(data: bytes) -> None:
-    from PIL import Image
+    # OpenCV, pas Pillow : OpenCV est une dépendance déclarée de annotations
+    # (requirements.txt) et lit déjà toutes les images du projet ; Pillow n'y
+    # figure pas, et son absence faisait échouer tout transfert.
+    import cv2
 
     try:
-        with Image.open(io.BytesIO(data)) as im:
-            im.verify()
+        image = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_UNCHANGED)
     except Exception as exc:
         raise ValueError("Cliché Fishial illisible.") from exc
+    if image is None or image.size == 0:
+        raise ValueError("Cliché Fishial illisible.")
 
 
 def model_signature() -> dict:
@@ -102,7 +105,7 @@ def _taxa(session, taxon_ids: set[str]) -> list[dict]:
 
 def export_library(output_root: Path, *, db_path: Path | None = None) -> dict:
     from fishial_gallery import active_reference_vectors
-    from .app_settings import get_setting
+    from .app_settings import DEFAULT_FISHIAL_MIN_REFS, get_setting
 
     signature = model_signature()
     output_root = Path(output_root)
@@ -157,12 +160,12 @@ def export_library(output_root: Path, *, db_path: Path | None = None) -> dict:
                     "model": signature, "taxa": taxa, "references": rows,
                     "reference_count": len(rows), "species_count": len({r["taxon_id"] for r in rows}),
                     "references_without_image": missing_images,
-                    "activation_min_refs": int(get_setting("fishial_min_refs", 5)),
+                    "activation_min_refs": int(get_setting("fishial_min_refs", DEFAULT_FISHIAL_MIN_REFS)),
                 }
                 z.writestr("library.json", json.dumps(manifest, ensure_ascii=False, indent=2))
                 z.writestr("LISEZ-MOI.txt", (
                     "AquaMeasure - Fishial local\n\n"
-                    "Sur le poste destinataire : Données & IA > Fishial > Importer un Fishial local.\n"
+                    "Sur le poste destinataire : Données > Fishial > Importer un Fishial local.\n"
                     "Le ZIP contient les références déjà ajoutées à Fishial, toutes sessions confondues,\n"
                     "leurs espèces et les clichés encore disponibles. Les vidéos ne sont pas nécessaires.\n"
                     "Les références existantes sont conservées. Réimporter le même ZIP ne les double pas.\n"

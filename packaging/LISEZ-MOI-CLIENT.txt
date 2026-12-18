@@ -30,8 +30,8 @@ souhaité. Conservez aussi les vidéos originales et sauvegardez votre travail.
 
 MANUELS
 Huit guides sont fournis, en PDF pour les lire et en Word pour les adapter :
-- 01_Utilisation : manuel utilisateur et guide des modèles IA.
-- 02_Calibration_et_mesure : méthode de calibration et calcul des longueurs.
+- 01_Utilisation : démarrage rapide, manuel utilisateur et guide des modèles IA.
+- 02_Calibration_et_mesure : guide technique (flash, calibration, mesure).
 - 03_Code_et_donnees : code, base de données et formats d'export.
 - 04_Evolutions : changements de septembre 2026.
 Le fichier Manuels/LIRE-MOI.txt décrit le contenu de chaque guide.

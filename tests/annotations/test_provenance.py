@@ -94,11 +94,11 @@ class ProvenanceWriteTest(TempDbCase):
         with session_scope(self.db_path) as db:
             ann = db.get(SpatialAnnotation, ann_id)
             ann.taxon_node_id = "fam-1"
-            spatial.mark_reviewed(ann, status=STATUS_IDENTIFIED, reviewed_by="Pierrick")
+            spatial.mark_reviewed(ann, status=STATUS_IDENTIFIED, reviewed_by="Camille")
         with session_scope(self.db_path) as db:
             ann = db.get(SpatialAnnotation, ann_id)
             self.assertEqual(ann.identification_status, STATUS_IDENTIFIED)
-            self.assertEqual(ann.reviewed_by, "Pierrick")
+            self.assertEqual(ann.reviewed_by, "Camille")
             self.assertIsNotNone(ann.reviewed_at)
             # Ce qui suit est l'objet meme du test.
             self.assertEqual(ann.source, "model")

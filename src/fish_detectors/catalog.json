@@ -32,11 +32,28 @@
       "default_conf": 0.25
     },
     {
+      "id": "aquameasure-public-onnx",
+      "label": "AquaMeasure rapide - poisson générique (ONNX, processeur)",
+      "backend": "onnx",
+      "family": "yolo-onnx",
+      "description": "Le meme modele generique que le secours AquaMeasure, exporte en ONNX. Sur un PC sans carte graphique, c'est le detecteur conseille : environ 0,1 s par image, contre 0,2 a 7 s pour le meme modele sous PyTorch selon la charge du poste. Il ne fait pas le suivi lui-meme : le suivi prend alors le modele PyTorch equivalent.",
+      "origin": "Projet AquaMeasure",
+      "license": "Interne",
+      "classes_label": "fish",
+      "bundled_paths": [
+        "annotations/models/fish_detect_public.onnx"
+      ],
+      "default_conf": 0.25,
+      "options": {
+        "iou": 0.45
+      }
+    },
+    {
       "id": "fishial-detector-v26",
       "label": "Fishial - détection + classification",
       "backend": "ultralytics",
       "family": "yolo",
-      "description": "Chaine Fishial de reference : le detecteur officiel localise les poissons, puis le classifieur Fishial propose une espece pour chaque crop. La proposition reste a valider humainement.",
+      "description": "Trouve plus de petits poissons et propose une espèce, à valider. Environ une demi-seconde par image sur processeur (YOLO26 nano, 640 px natif, inférence à 1280 px).",
       "origin": "Fishial.ai",
       "homepage": "https://fishial.ai",
       "license": "CC BY-NC-SA 4.0",
@@ -46,7 +63,7 @@
       ],
       "download_url": "https://storage.googleapis.com/fishial-ml-resources/detector_v26_n3.zip",
       "filename": "detector_v26_n3/model.pt",
-      "size_bytes": 108000000,
+      "size_bytes": 131193007,
       "imgsz": 1280,
       "default_conf": 0.25,
       "options": {

@@ -33,6 +33,9 @@ Ce que porte la racine choisie
 **Sans configuration, rien ne bouge** : on retombe exactement sur les
 emplacements historiques (`annotations/data/fish_annotations.db`,
 `<dépôt>/camera_parameters`, `<dépôt>/data/exports`, `<dépôt>/data/media`).
+Seule exception : si le dossier du programme n'est pas inscriptible
+(installation dans « Program Files »), la racine devient
+`Documents/AquaMeasure - Donnees`, et la page Paramètres le dit.
 
 Priorités
 ---------
@@ -67,14 +70,40 @@ ENV_CONFIG_PATH = "AQUAMEASURE_STORAGE_CONFIG"
 KEY_DATA_ROOT = "data_root"
 KEY_LAST_BACKUP_AT = "last_backup_at"
 KEY_LAST_BACKUP_PATH = "last_backup_path"
+# Sauvegarde à restaurer au prochain démarrage (chemin du dossier daté) :
+# une base ouverte ne se remplace pas à chaud (voir `backup.py`).
+KEY_PENDING_RESTORE = "restauration_en_attente"
+# Version (ou empreinte du schéma) du dernier lancement : un changement
+# déclenche la copie « avant mise à jour » avant toute migration.
+KEY_LAST_VERSION = "derniere_version"
+# Sauvegarde de fermeture qui n'a pas pu finir (date et raison), dite au
+# démarrage suivant puis effacée.
+KEY_CLOSE_BACKUP_FAILURE = "sauvegarde_fermeture_echec"
+# Vrai dès que les réglages vivent sous une racine des données : l'ancien
+# fichier du dossier du programme n'est plus jamais repris ensuite.
+KEY_SETTINGS_MIGRATED = "reglages_migres"
 
-_KNOWN_KEYS = (KEY_DATA_ROOT, KEY_LAST_BACKUP_AT, KEY_LAST_BACKUP_PATH)
+_KNOWN_KEYS = (
+    KEY_DATA_ROOT,
+    KEY_LAST_BACKUP_AT,
+    KEY_LAST_BACKUP_PATH,
+    KEY_PENDING_RESTORE,
+    KEY_LAST_VERSION,
+    KEY_CLOSE_BACKUP_FAILURE,
+    KEY_SETTINGS_MIGRATED,
+)
+
+# Racine de repli quand le dossier du programme n'est pas inscriptible
+# (installation dans « Program Files ») et qu'aucune racine n'est choisie.
+FALLBACK_DIR_NAME = "AquaMeasure - Donnees"
 
 # Sous-chemins, relatifs à la racine choisie.
 DB_FILE_NAME = "fish_annotations.db"
 CAMERA_PARAMS_SUBDIR = "camera_parameters"
 EXPORTS_SUBDIR = Path("data") / "exports"
 MEDIA_SUBDIR = Path("data") / "media"
+# Sauvegardes complètes (voir `backup.py`), sous la racine.
+BACKUPS_SUBDIR = "sauvegardes"
 
 # Cache mémoire : `app_data_root()` est appelé à chaque accès à un fichier de
 # calibration ; relire le JSON à chaque fois serait absurde. La clé porte la
@@ -160,12 +189,13 @@ def invalidate_cache() -> None:
     global _cache_key, _cache_value
     _cache_key = None
     _cache_value = {}
+    _writable_cache.clear()
 
 
 # ── Racine des données ────────────────────────────────────────────────────
 
 
-def default_data_root() -> Path:
+def program_data_root() -> Path:
     """Racine historique : la racine du dépôt.
 
     C'est ce que `os.getcwd()` valait en pratique, puisque `main.py` fait
@@ -177,6 +207,73 @@ def default_data_root() -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     return _REPO_ROOT
+
+
+def documents_dir() -> Path:
+    """Dossier « Documents » de l'utilisateur (déplacé ou non par Windows)."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            buf = ctypes.create_unicode_buffer(wintypes.MAX_PATH)
+            # CSIDL_PERSONAL = 5 : suit la redirection éventuelle du dossier.
+            if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buf) == 0:
+                if buf.value:
+                    return Path(buf.value)
+        except (AttributeError, OSError, ValueError):
+            pass
+    return Path.home() / "Documents"
+
+
+def fallback_data_root() -> Path:
+    return documents_dir() / FALLBACK_DIR_NAME
+
+
+# Résultat du test d'écriture, par dossier : `default_data_root()` est appelé
+# à chaque accès à un fichier, on ne sonde le disque qu'une fois.
+_writable_cache: Dict[str, bool] = {}
+
+
+def is_writable_dir(path: Path) -> bool:
+    """Vrai si l'on peut créer un fichier dans `path` (sonde réelle, en cache)."""
+    key = str(path)
+    if key in _writable_cache:
+        return _writable_cache[key]
+    import tempfile
+
+    ok = False
+    try:
+        fd, name = tempfile.mkstemp(prefix=".aquameasure_", dir=str(path))
+        os.close(fd)
+        os.unlink(name)
+        ok = True
+    except OSError:
+        ok = False
+    _writable_cache[key] = ok
+    return ok
+
+
+def is_fallback_root() -> bool:
+    """Vrai quand, faute de racine choisie, le dossier du programme est
+    protégé en écriture : les données partent alors dans Documents."""
+    if configured_data_root() is not None:
+        return False
+    return not is_writable_dir(program_data_root())
+
+
+def default_data_root() -> Path:
+    """Racine sans configuration : le dossier du programme s'il est
+    inscriptible, sinon `Documents/AquaMeasure - Donnees`.
+
+    Un programme installé dans « Program Files » ne peut pas écrire à côté de
+    lui : sans ce repli, la première calibration échouait, ou Windows la
+    rangeait dans un dossier virtuel introuvable.
+    """
+    program = program_data_root()
+    if is_writable_dir(program):
+        return program
+    return fallback_data_root()
 
 
 def configured_data_root() -> Optional[Path]:
@@ -216,6 +313,8 @@ def configured_db_path() -> Optional[Path]:
 
 
 def default_db_path() -> Path:
+    if is_fallback_root():
+        return fallback_data_root() / DB_FILE_NAME
     if getattr(sys, "frozen", False):
         return default_data_root() / "annotations" / "data" / DB_FILE_NAME
     return _PKG_ROOT / "data" / DB_FILE_NAME
@@ -415,10 +514,22 @@ def copyable_sources() -> list[tuple[Path, Path]]:
     """Couples (source absolue, destination relative) à recopier vers une racine.
 
     On ne recopie que ce que l'application sait produire : base, calibrations,
-    exports, médias - pris à leur emplacement **effectif** du moment. Le reste
-    du dossier de travail ne la regarde pas.
+    exports, médias, réglages et sauvegardes - pris à leur emplacement
+    **effectif** du moment. Sans les deux derniers, la nouvelle racine
+    repartait des réglages par défaut et d'une liste de sauvegardes vide.
+    Le reste du dossier de travail ne la regarde pas.
     """
+    from . import app_settings
+
     pairs: list[tuple[Path, Path]] = []
+    # Sans effet de bord : on ne déclenche pas ici la reprise de l'ancien
+    # fichier du dossier du programme.
+    settings = app_settings.current_settings_path()
+    if settings.is_file():
+        pairs.append((settings, Path(app_settings.SETTINGS_FILE_NAME)))
+    backups = data_root() / BACKUPS_SUBDIR
+    if backups.is_dir():
+        pairs.append((backups, Path(BACKUPS_SUBDIR)))
     db = annotations_db_path()
     if db.is_file():
         pairs.append((db, Path(DB_FILE_NAME)))

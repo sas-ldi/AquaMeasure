@@ -30,6 +30,53 @@ REASON_OFFSET_INDETERMINABLE = fref.REASON_OFFSET_INDETERMINABLE
 REASON_GEOMETRIE_ILLISIBLE = "geometrie_illisible"
 REASON_HORS_RANG = "taxon_absent_du_rang_demande"
 REASON_FRAME_NON_IDENTIFIEE = "frame_contient_un_poisson_non_identifie"
+# Image extraite mais pas écrite sur le disque (disque plein, droits).
+REASON_IMAGE_NON_ECRITE = "image_non_ecrite"
+
+# Raisons pour lesquelles une image prévue n'a pas été produite : ce sont
+# elles que compte « Export incomplet : N images sur M » (X6).
+FRAME_REASONS = (
+    REASON_MEDIA_INTROUVABLE,
+    REASON_FICHIER_INTROUVABLE,
+    REASON_FRAME_ILLISIBLE,
+    REASON_IMAGE_NON_ECRITE,
+)
+
+JPEG_QUALITY = 95
+
+
+def write_image(path: Path, image, *, quality: int = JPEG_QUALITY) -> None:
+    """Écrit une image (JPEG ou PNG selon l'extension) ; lève `OSError` si rien n'est écrit.
+
+    `cv2.imwrite` n'accepte pas les chemins non ASCII sous Windows (session
+    « Hélène », dossier « Données ») et rend seulement `False` : l'export
+    sortait sans ses images (X5). L'image est encodée en mémoire
+    (`cv2.imencode`), puis écrite par Python, qui accepte tous les chemins.
+    """
+    import cv2
+
+    path = Path(path)
+    ext = path.suffix.lower() or ".jpg"
+    params = [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)] if ext in (".jpg", ".jpeg") else []
+    ok, buffer = cv2.imencode(ext, image, params)
+    if not ok:
+        raise OSError(f"Image impossible à encoder : {path.name}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(buffer.tobytes())
+
+
+def read_image(path: Path):
+    """Lit une image quel que soit son chemin (`cv2.imread` refuse l'Unicode sous Windows)."""
+    import cv2
+    import numpy as np
+
+    try:
+        data = np.frombuffer(Path(path).read_bytes(), dtype=np.uint8)
+    except OSError:
+        return None
+    if data.size == 0:
+        return None
+    return cv2.imdecode(data, cv2.IMREAD_COLOR)
 
 
 class ExportExclusions:
@@ -43,6 +90,8 @@ class ExportExclusions:
 
     def __init__(self) -> None:
         self._rows: List[Dict[str, Any]] = []
+        # Images prévues mais non produites : (media_id, image) -> raison.
+        self._frames: Dict[tuple, str] = {}
 
     def add(
         self,
@@ -63,6 +112,7 @@ class ExportExclusions:
 
     def add_frame(self, export_frame: "ExportFrame", reason: str, *, detail: Optional[str] = None) -> None:
         """Exclut toutes les annotations d'une frame (image non produite)."""
+        self._frames.setdefault((export_frame.media_id, export_frame.frame_index), reason)
         for ann in export_frame.annotations:
             self.add(
                 ann.id,
@@ -89,12 +139,22 @@ class ExportExclusions:
         )
         return f"{len(self._rows)} annotations exclues ({detail})"
 
+    def frames_not_written(self) -> int:
+        """Images prévues que l'export n'a pas pu produire (vidéo absente, image illisible)."""
+        return len(self._frames)
+
+    def frames_by_reason(self) -> Dict[str, int]:
+        return dict(Counter(self._frames.values()))
+
     def as_dict(self) -> Dict[str, Any]:
         return {
             "count": len(self._rows),
             "by_reason": self.by_reason(),
             "summary": self.summary(),
             "rows": self.rows(),
+            # « Export incomplet : N images sur M » se lit ici (X6).
+            "frames_not_written": self.frames_not_written(),
+            "frames_by_reason": self.frames_by_reason(),
         }
 
     def __len__(self) -> int:
@@ -302,9 +362,7 @@ def materialize_frame_image(
         export_frame.calibration = None
         w, h = media.width or 640, media.height or 480
         try:
-            import cv2
-
-            img = cv2.imread(str(dest_path))
+            img = read_image(dest_path)
             if img is not None:
                 h, w = img.shape[:2]
         except ImportError:
@@ -357,7 +415,12 @@ def materialize_frame_image(
         k: v for k, v in meta.items() if k != "image_space"
     } or None
 
-    cv2.imwrite(str(dest_path), frame)
+    try:
+        write_image(dest_path, frame)
+    except OSError as exc:
+        if exclusions is not None:
+            exclusions.add_frame(export_frame, REASON_IMAGE_NON_ECRITE, detail=str(exc))
+        return None
     h, w = frame.shape[:2]
     return w, h
 

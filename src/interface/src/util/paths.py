@@ -18,10 +18,19 @@ dépend plus du répertoire courant.
 from __future__ import annotations
 
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 
+@lru_cache(maxsize=1)
 def app_root() -> Path:
+    """Dossier du programme, calculé une fois pour toute l'exécution.
+
+    `Path.resolve()` interroge le disque à chaque appel (jusqu'à 100 ms sur
+    un dossier synchronisé, relevé du 29/11/2026), et cette racine est relue
+    par chaque contrôleur à chaque lecture en base. Elle ne change pas tant
+    que le programme tourne.
+    """
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent
     # interface/src/util/paths.py -> repo test/
@@ -271,7 +280,10 @@ def calibration_origin(profile: str | None = None) -> dict:
 
 
 def calibration_summary(profile: str | None = None) -> str:
-    """Une ligne lisible : « 19/08/2026 19:03 · calcul local · RMSE 0.54 px »."""
+    """Une ligne lisible : « 19/08/2026 19:03 · calcul local · Erreur de
+    calibration : 0,54 px » (mots de `calib_package_io.calibration_error_text`)."""
+    from src.util.calib_package_io import calibration_error_text
+
     info = calibration_origin(profile)
     if not info["complete"]:
         return ""
@@ -279,7 +291,7 @@ def calibration_summary(profile: str | None = None) -> str:
     if info["source"]:
         parts.append(info["source"])
     if info["rmse"] >= 0:
-        parts.append(f"RMSE {info['rmse']:.2f} px")
+        parts.append(calibration_error_text(info["rmse"]))
     return " · ".join(parts)
 
 

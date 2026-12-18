@@ -572,7 +572,7 @@ class SessionGalleryPromotionTest(TempDbCase):
                 family_text="Aquidae",
                 genus_text="Aqua",
                 species_text="Aqua testensis",
-                reviewed_by="Pierrick Test",
+                reviewed_by="Camille Test",
             )
             self.species_id = resolved["species_id"]
         with session_scope(self.db_path) as db:

@@ -1,9 +1,14 @@
 """Génère les Word courants depuis les Markdown, sans texte dupliqué.
 
-Usage : python docs/build_word.py
+Usage : python docs/build_word.py [--version 2026.12.18]
+
+Les documents et leur classement viennent de ``documents.json``. Le pied de
+page porte la version de l'application, lue dans ``src/interface/main.py``
+(``APP_VERSION``) ; ``--version`` la remplace pour une édition en avance.
 """
 from __future__ import annotations
 
+import argparse
 from pathlib import Path
 import json
 import re
@@ -20,15 +25,25 @@ from PIL import Image
 
 HERE = Path(__file__).resolve().parent
 OUT = HERE / "word"
+MAIN = HERE.parent / "src" / "interface" / "main.py"
 DOCUMENTS = json.loads((HERE / "documents.json").read_text(encoding="utf-8"))
 CURRENT_SOURCE = HERE
 # Tailles de lecture pour les figures des tutoriels (largeur, hauteur maxi).
 FIGURE_SIZES = {
-    "08-sessions": (17.1, 10.8),
-    "05k-point-ponctuel-detail": (8.0, 12.0),
-    "05m-trajectoire-in-detail": (6.8, 12.0),
-    "05j-broutage-et-bouchees-detail": (8.8, 10.8),
+    "08-bilan": (17.1, 17.1),
+    "05b-fiche": (7.0, 9.5),
+    "06b-registre": (17.1, 6.0),
+    "09-comportements": (14.0, 6.5),
+    "09b-sauvegardes": (14.0, 6.5),
+    "06d-fishial-transfert": (15.0, 3.0),
+    "11b-ajout-modeles-detail": (15.0, 4.0),
 }
+
+
+def app_version() -> str:
+    """``APP_VERSION`` de ``main.py``, sans importer l'application."""
+    found = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', MAIN.read_text(encoding="utf-8"), re.M)
+    return found[1] if found else ""
 
 
 def inline(p, text):
@@ -43,7 +58,7 @@ def inline(p, text):
             target = match[2]
             parts = urlsplit(target)
             if not parts.scheme and not parts.netloc:
-                local = (CURRENT_SOURCE.parent / parts.path).resolve()
+                local = (CURRENT_SOURCE.parent / parts.path).resolve() if parts.path else CURRENT_SOURCE
                 relative = local.relative_to(HERE.parent).as_posix()
                 target = "https://github.com/sas-ldi/AquaMeasure/blob/main/" + quote(relative)
                 if parts.fragment:
@@ -59,7 +74,7 @@ def inline(p, text):
             p.add_run(token)
 
 
-def new_document(title):
+def new_document(title, version):
     doc = Document()
     sec = doc.sections[0]
     sec.page_width, sec.page_height = Cm(21), Cm(29.7)
@@ -97,7 +112,7 @@ def new_document(title):
         run.font.color.rgb = RGBColor(0, 0, 0)
     footer = sec.footer.paragraphs[0]
     footer.alignment = WD_ALIGN_PARAGRAPH.RIGHT
-    footer.add_run("Version du 8 septembre 2026   ·   ").font.size = Pt(8)
+    footer.add_run(f"Version {version}   ·   ").font.size = Pt(8)
     field = OxmlElement("w:fldSimple"); field.set(qn("w:instr"), "PAGE")
     footer._p.append(field)
     doc.add_paragraph(title, "Title")
@@ -297,13 +312,17 @@ def render(doc, source, *, skip_title=True):
 
 
 def main():
+    parser = argparse.ArgumentParser(description="Produit les Word de la documentation.")
+    parser.add_argument("--version", default=app_version(),
+                        help="version écrite en pied de page (par défaut APP_VERSION de main.py)")
+    version = parser.parse_args().version
     OUT.mkdir(exist_ok=True)
     for entry in DOCUMENTS:
         source = HERE / entry["source"]
         output = OUT / entry["category"] / (entry["stem"] + ".docx")
         output.parent.mkdir(parents=True, exist_ok=True)
         title = source.read_text(encoding="utf-8-sig").splitlines()[0].lstrip("# ")
-        doc = new_document(title)
+        doc = new_document(title, version)
         render(doc, source)
         doc.save(output)
         print(output.relative_to(HERE), flush=True)

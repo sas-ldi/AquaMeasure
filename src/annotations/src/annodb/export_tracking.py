@@ -45,6 +45,7 @@ from .export_media import (
     ExportExclusions,
     ExportFrame,
 )
+from .export_behavior import ORIGIN_TRACK
 from .models import MediaAsset, Track, TrackSample
 
 log = logging.getLogger(__name__)
@@ -73,6 +74,15 @@ MOT_GT_COLUMNS = ("frame", "id", "x", "y", "w", "h", "conf", "class", "visibilit
 COCO_VID_NAME = "coco_vid.json"
 TRACK_EVENTS_NAME = "track_events.jsonl"
 EVENT_SCHEMA = "aquameasure.track_events.v1"
+# Deux formes d'événement dans `events` et `track_events.jsonl`, une seule
+# source (`export_behavior.collect_events`, champ `source_table`) :
+# - daté sur une piste (`temporal_events`, instant ou intervalle) ;
+# - posé sur la fiche d'un poisson, sans piste : instant ou durée datés
+#   (`fish_events`), ou ancien drapeau (`spatial_behavior_flags`) daté par
+#   l'image où le poisson a été enregistré. Il porte le cadre du poisson.
+FORM_TRACK = "date_sur_piste"
+FORM_FICHE = "drapeau_de_fiche"
+FISH_BBOX_SPACE = "image_de_reference_de_la_video"
 MOT_ROOT = "mot"
 MOT_IMAGE_DIR = "img1"
 FRAMES_MAP_NAME = "frames_map.csv"
@@ -297,6 +307,7 @@ def build_track_events(
     *,
     resolve_image: Callable[[str, int], Dict[str, Any]],
     exclusions: ExportExclusions,
+    video_id_of_media: Optional[Dict[str, Any]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Relie les actions aux identifiants COCO-VID, sans arrondir leurs frames.
 
@@ -308,11 +319,20 @@ def build_track_events(
     payload: List[Dict[str, Any]] = []
     used_types: Dict[str, Dict[str, Any]] = {}
     for event in sorted(events, key=lambda row: (row["media_id"], row["frame_start"], row["event_id"])):
-        track = tracks.get(event["track_id"])
-        if track is None:
+        origin = event.get("origin") or ORIGIN_TRACK
+        on_fish = origin != ORIGIN_TRACK
+        track = tracks.get(event["track_id"]) if event.get("track_id") else None
+        if track is None and event.get("track_id"):
             exclusions.add(event["event_id"], "piste_absente_de_l_export",
                            media_id=event["media_id"], frame_index=event["frame_start"])
             continue
+        if track is None:
+            # Événement posé sur la fiche d'un poisson, sans piste : il sort
+            # aussi, avec son poisson (`annotation_db_id`). Si le poisson
+            # porte une piste exportée, `track_id` la nomme ; sinon None.
+            fish_track = tracks.get(event.get("fish_track_id")) if on_fish else None
+            track = {"id": fish_track["id"] if fish_track else None,
+                     "video_id": (video_id_of_media or {}).get(event["media_id"], event.get("video_id"))}
         start, end = int(event["frame_start"]), int(event["frame_end"])
         key = event["event_type"]
         kind = types.get(key, {})
@@ -327,12 +347,24 @@ def build_track_events(
         }
         start_image = resolve_image(event["media_id"], start)
         end_image = start_image if start == end else resolve_image(event["media_id"], end)
+        # Sous-ensemble de l'événement : celui de ses images. Deux bornes dans
+        # deux sous-ensembles feraient apprendre et évaluer le même geste.
+        splits = {img.get("split") for img in (start_image, end_image)} - {None}
+        if len(splits) > 1:
+            raise ValueError(
+                f"Événement {event['event_id']} coupé entre {sorted(splits)} : "
+                "ses deux bornes doivent rester dans le même sous-ensemble"
+            )
         fps = event.get("fps")
-        payload.append({
+        row = {
             "id": event["event_id"], "event_type": key,
+            "form": FORM_FICHE if on_fish else FORM_TRACK,
+            "source_table": origin,
             "label": used_types[key]["label"], "scope": scope,
             "video_id": track["video_id"], "media_id": event["media_id"],
-            "track_id": track["id"], "track_db_id": event["track_id"],
+            "track_id": track["id"],
+            "track_db_id": event.get("fish_track_id") if on_fish else event["track_id"],
+            "annotation_db_id": event.get("annotation_id"),
             "frame_index": start if scope == "instant" else None,
             "frame_start": start, "frame_end": end,
             "frame_index_convention": "absolute_zero_based",
@@ -344,9 +376,25 @@ def build_track_events(
             "end_image_id": end_image.get("image_id"),
             "start_image_file_name": start_image.get("file_name"),
             "end_image_file_name": end_image.get("file_name"),
+            # Image hors des images de piste : entrée de `event_images`.
+            "start_event_image_id": start_image.get("event_image_id"),
+            "end_event_image_id": end_image.get("event_image_id"),
+            "split": next(iter(splits), None),
             "source": event["source"], "author": event["author"],
             "confidence": event["confidence"], "created_at": event["created_at"],
-        })
+        }
+        if on_fish:
+            # Le poisson qui porte l'événement : cadre, espèce relue, mesure.
+            row.update({
+                "spatial_annotation_id": event.get("annotation_id"),
+                "fish_bbox": event.get("fish_bbox"),
+                "fish_bbox_space": FISH_BBOX_SPACE,
+                "taxon_node_id": event.get("taxon_node_id"),
+                "scientific_name": event.get("taxon"),
+                "identification_state": event.get("identification_state"),
+                "measurement_mm": event.get("measurement_mm"),
+            })
+        payload.append(row)
     return payload, [used_types[key] for key in sorted(used_types)]
 
 
@@ -367,6 +415,7 @@ def write_coco_vid(
     events: Optional[List[Dict[str, Any]]] = None,
     event_types: Optional[List[Dict[str, Any]]] = None,
     excluded_events: Optional[List[Dict[str, Any]]] = None,
+    event_images: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """Écrit `coco_vid.json` - le pivot du suivi (structure TAO/COCO-VID).
 
@@ -376,6 +425,9 @@ def write_coco_vid(
     conversion de numéro de frame près - documentée dans `frames_map.csv`.
     L'extension AquaMeasure `events` décrit les points et durées sur les pistes ;
     `event_ids` les relie aux pistes et aux boîtes des frames concernées.
+    `event_images` liste une fois chaque image d'événement prise hors des
+    images de piste, avec son sous-ensemble : elle n'est pas dans `images`,
+    faute de quoi un chargeur COCO-VID la lirait comme une image sans poisson.
     """
     events = events or []
     events_by_track: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
@@ -439,6 +491,9 @@ def write_coco_vid(
         # sorti (les lecteurs COCO ignorent les clés inconnues).
         "excluded_annotations": exclusions.rows(),
         "events": events,
+        "event_images": [
+            {k: v for k, v in image.items() if k != "group"} for image in event_images or []
+        ],
         "event_types": event_types or [],
         "excluded_events": excluded_events or [],
     }

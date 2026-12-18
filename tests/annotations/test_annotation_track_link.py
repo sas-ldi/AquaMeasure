@@ -186,11 +186,20 @@ class AnnotationTrackLinkTest(TempDbCase):
             "Scarus rubroviolaceus", genus_name="Scarus", family_name="Scaridae",
         )
         fa.update_observation(out["ann_id"], taxon_node_id=taxon_id)
+        # Lot U : un trajet que plus aucun poisson ne porte part avec le
+        # dernier (cas suivant). Ici un second poisson, non identifié, le
+        # porte encore : il reste, sans l'espèce du poisson supprimé.
+        fa.add_observation(
+            str(self.media), 3941,
+            {"x1": 12.0, "y1": 20.0, "x2": 112.0, "y2": 140.0},
+            source="manual", track_id=track_id, frame_ref="absolute",
+        )
         with session_scope() as db:
             db.add(TrackSample(
                 track_id=track_id, frame_index=3940, cx=0.2, cy=0.3,
                 bbox_json='{"x_min":10,"y_min":20,"x_max":110,"y_max":140}',
             ))
+            self.assertEqual(db.get(Track, track_id).taxon_node_id, taxon_id)
 
         fa.delete_observation(out["ann_id"])
         with session_scope() as db:
@@ -205,6 +214,30 @@ class AnnotationTrackLinkTest(TempDbCase):
         self.assertEqual(stats["species_count"], 0)
         self.assertEqual(stats["max_per_species"], [])
         self.assertIsNone(plan.class_of_annotation.get(track_id))
+
+    def test_delete_last_fish_of_a_track_removes_the_track(self):
+        """Lot U : sans poisson, la piste restait comptée au bilan et partait
+        dans les exports de suivi ; elle part avec son dernier poisson."""
+        import fish_annotate as fa
+
+        from src.annodb.connection import session_scope
+        from src.annodb.models import Track, TrackSample
+
+        track_id = self._register_track(19)
+        out = fa.add_observation(
+            str(self.media), 3940,
+            {"x1": 10.0, "y1": 20.0, "x2": 110.0, "y2": 140.0},
+            source="manual", track_id=track_id, frame_ref="absolute",
+        )
+        with session_scope() as db:
+            db.add(TrackSample(
+                track_id=track_id, frame_index=3940, cx=0.2, cy=0.3,
+                bbox_json='{"x_min":10,"y_min":20,"x_max":110,"y_max":140}',
+            ))
+        fa.delete_observation(out["ann_id"])
+        with session_scope() as db:
+            self.assertIsNone(db.get(Track, track_id))
+            self.assertEqual(db.query(TrackSample).filter_by(track_id=track_id).count(), 0)
 
     def test_reclassification_with_conflicting_annotations_is_deterministic(self):
         import fish_annotate as fa

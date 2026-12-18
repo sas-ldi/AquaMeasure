@@ -236,6 +236,13 @@ class AttachPairTest(TempDbCase):
             )
 
     def test_reattacher_la_meme_paire_met_a_jour_sans_la_dupliquer(self):
+        """Rouvrir une prise ne la duplique pas et garde sa synchro figée.
+
+        Règle du 24/09/2026 (commit 986e442) : l'offset est gravé à la
+        première attache ; rouvrir la paire ne le réécrit pas. Seul un offset
+        donné explicitement (`refreeze_offset=True`, synchro revalidée par la
+        personne) le remplace.
+        """
         with session_scope(self.db_path) as db:
             sessions_mod.attach_media_pair(
                 db, self.session_id, left_media_id=self.left_id,
@@ -244,6 +251,16 @@ class AttachPairTest(TempDbCase):
             sessions_mod.attach_media_pair(
                 db, self.session_id, left_media_id=self.left_id,
                 right_media_id=self.right_id, frame_offset=9,
+            )
+        with session_scope(self.db_path) as db:
+            self.assertEqual(len(sessions_mod.media_pairs(db, self.session_id)), 1)
+            self.assertEqual(
+                sessions_mod.frame_offset_for_media(db, self.right_id), 3,
+            )
+            sessions_mod.attach_media_pair(
+                db, self.session_id, left_media_id=self.left_id,
+                right_media_id=self.right_id, frame_offset=9,
+                refreeze_offset=True,
             )
         with session_scope(self.db_path) as db:
             self.assertEqual(len(sessions_mod.media_pairs(db, self.session_id)), 1)

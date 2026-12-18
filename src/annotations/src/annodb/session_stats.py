@@ -17,6 +17,7 @@ from . import frame_ref as fref
 from . import sessions as sessions_mod
 from .identification import (
     authoritative_identification_clause,
+    identification_state,
     is_authoritative_identification,
     resolve_track_taxa,
 )
@@ -30,6 +31,9 @@ from .models import (
     TrackSample,
 )
 from .spatial import bbox_pixels_from_geometry, geometry_is_declared, geometry_space
+# Compte unique des événements (fiche, frise, registre, bilan) : réexporté ici
+# pour l'équipe qui construit le bilan de session.
+from .fish_events import count_events  # noqa: E402,F401
 
 log = logging.getLogger(__name__)
 
@@ -81,21 +85,21 @@ def _resolve_hierarchy(session: Session, taxon_id: Optional[str]) -> dict[str, O
             out["common_name"] = node.common_name
     # Les noeuds de rang « provisional » (Actinopterygii, fish) sont des
     # racines techniques : les recopier en espece ferait passer un poisson
-    # non identifie pour une determination. Le rang reste vide -> NA.
+    # non identifie pour une determination. Le rang reste vide.
     return out
 
 
-TAXON_NA = "NA"
+# Cellule d'un rang sans détermination. Règle du 29/11 : jamais « NA » écrit à
+# la place d'une espèce absente (R et pandas le liraient comme une donnée
+# manquante, et un poisson « à identifier » passait pour « non identifiable »).
+# La colonne `identification_state` dit lequel des deux.
+TAXON_EMPTY = ""
 
 
 def _taxon_fields(hier: dict[str, Optional[str]]) -> dict[str, str]:
-    """Colonnes taxonomiques du CSV - « NA » quand le rang n'est pas identifie.
-
-    Une cellule vide se lit comme une donnee perdue ; NA dit que l'observateur
-    n'a pas pu descendre a ce rang.
-    """
+    """Colonnes taxonomiques du CSV - cellule vide quand le rang n'est pas déterminé."""
     return {
-        key: (hier.get(key) or TAXON_NA)
+        key: (hier.get(key) or TAXON_EMPTY)
         for key in ("family", "genus", "species", "common_name")
     }
 
@@ -263,6 +267,11 @@ def compute_session_stats(session: Session, media: MediaAsset) -> dict[str, Any]
         .where(Track.media_id == media_id)
     ) or 0
 
+    # Événements comptés par la lecture unique (piste, poisson sans piste,
+    # anciens drapeaux) : le bilan dit le même nombre que la fiche, la frise
+    # et le registre.
+    counted = count_events(session, media_ids=[media_id], fps=media.fps)
+
     legacy = _legacy_frame_counts(session, media_id)
     offset = _frame_offset(session, media_id)
     frame_ref_warning = ""
@@ -291,6 +300,9 @@ def compute_session_stats(session: Session, media: MediaAsset) -> dict[str, Any]
         "grazing_count": grazing_count,
         "grazing_duration_s": round(grazing_duration_s, 2),
         "grazing_freq_per_min": round(grazing_freq_per_min, 3) if grazing_freq_per_min is not None else None,
+        "event_total": counted["total"],
+        "event_tally": counted["tally"],
+        "event_summary": counted["summary"],
         "max_fish_on_screen": max_on_screen,
         "species_count": len(species_in_session),
         "max_per_species": max_per_species_named,
@@ -441,6 +453,9 @@ def iter_session_timeline_rows(session: Session, media: MediaAsset):
                 "track_id": track.id,
                 "external_track_id": track.external_track_id,
                 **_taxon_fields(hier),
+                "identification_state": identification_state(
+                    track, authoritative=tax_id is not None,
+                ),
                 "is_grazing": is_grazing,
                 "grazing_event_id": event_id or "",
                 "event_type": event_type,
@@ -493,6 +508,7 @@ def iter_session_timeline_rows(session: Session, media: MediaAsset):
             "track_id": ann.track_id or "",
             "external_track_id": "",
             **_taxon_fields(hier),
+            "identification_state": identification_state(ann, authoritative=tax_id is not None),
             "is_grazing": is_grazing,
             "grazing_event_id": event_id or "",
             "event_type": event_type,
@@ -512,6 +528,8 @@ TIMELINE_CSV_FIELDS = [
     "frame_index", "frame_ref", "time_offset_s", "wall_clock_time",
     "track_id", "external_track_id",
     "family", "genus", "species", "common_name",
+    # identification_state : identifié, à identifier ou non identifiable.
+    "identification_state",
     # event_type : clé du catalogue event_types (grazing, …) couvrant la frame.
     "is_grazing", "grazing_event_id", "event_type",
     "bbox_x1", "bbox_y1", "bbox_x2", "bbox_y2",

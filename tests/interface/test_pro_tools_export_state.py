@@ -151,10 +151,13 @@ class ProToolsExportStateTest(unittest.TestCase):
         self.assertEqual(controller.sessionExportState, "idle")
         run.assert_called_once()
 
-    def test_unknown_session_format_falls_back_to_coco(self):
+    def test_unknown_session_format_falls_back_to_csv(self):
+        # 29/11 (P13) : les tableaux par défaut, plus le jeu COCO.
         controller = ProToolsController()
+        self.assertEqual(controller.sessionExportFormat, "csv")
+        controller.sessionExportFormat = "tracking"
         controller.sessionExportFormat = "invented"
-        self.assertEqual(controller.sessionExportFormat, "coco")
+        self.assertEqual(controller.sessionExportFormat, "csv")
 
     def test_fishial_import_refresh_signal_and_user_summary_after_process(self):
         output = tempfile.TemporaryDirectory(prefix="fishial_import_")

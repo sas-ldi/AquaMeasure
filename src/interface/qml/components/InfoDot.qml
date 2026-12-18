@@ -11,7 +11,7 @@ import AquaMeasure
 // Survol → infobulle multi-ligne (largeur plafonnée à `maxTipWidth`).
 // Clic → l'infobulle reste affichée quelques secondes : indispensable sur
 // écran tactile, où il n'y a pas de survol. Même idiome « épinglé » que
-// GhostButton / ToolButtonAM.
+// GhostButton.
 //
 // La pastille se masque toute seule quand `text` est vide : on peut donc
 // écrire `info: condition ? qsTr("…") : ""` sans gérer la visibilité.
@@ -121,7 +121,7 @@ Item {
             anchors.centerIn: parent
             text: "i"
             font.family: Theme.fontFamily
-            font.pixelSize: Math.round(root.diameter * 0.7)
+            font.pixelSize: Math.max(Theme.fzMin, Math.round(root.diameter * 0.7))
             font.weight: Font.DemiBold
             font.italic: true
             color: root.showing ? Theme.accentText : Theme.textDim
@@ -156,7 +156,7 @@ Item {
         text: root.text
     }
 
-    ToolTip {
+    AppToolTip {
         id: tip
         // Le parent explicite evite un placement a l'origine de la page dans
         // les StackView, Loader et panneaux defilants.

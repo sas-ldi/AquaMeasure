@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import time
 from pathlib import Path
@@ -11,7 +12,9 @@ from PySide6.QtCore import Property, QObject, QThread, QUrl, Signal, Slot
 
 import fish_detectors as fd
 from fish_detectors.spec import SAM3_CUSTOM_ID, sam3_prompt_entry
+from src.backend import model_threads
 from src.util.log_model import LogModel
+from src.util.wording import plural
 
 _SUFFIX_BACKENDS = {
     ".pt": "ultralytics",
@@ -20,6 +23,53 @@ _SUFFIX_BACKENDS = {
     ".torchscript": "ultralytics",
     ".pth": "rfdetr",
 }
+
+# Mots de terrain repris tels quels du gestionnaire des détecteurs.
+MISSING_PACKAGES_TEXT = "Composants à installer sur ce PC : "
+SUGGESTION_TEXT = "Détecteur prêt sur ce PC, à choisir dans « Détection IA » : "
+_HF_LOGIN = "huggingface-login"
+_PYTHON_PREFIX = "python>="
+
+
+def short_detector_label(label: str) -> str:
+    """Nom court d'un détecteur, pour la ligne « IA de ce poste ».
+
+    « Community Fish Detector 1.00 (YOLOv12x) » devient « Community Fish
+    Detector 1.00 », « Meta SAM 3 - poisson (prompt texte) » devient « Meta
+    SAM 3 » : l'architecture et la variante restent dans l'infobulle, avec le
+    nom complet du catalogue.
+    """
+    text = re.sub(r"\s*\([^)]*\)", "", label or "").strip()
+    head = text.split(" - ", 1)[0].strip()
+    return head or text or (label or "")
+
+
+def plain_detector_reason(status) -> str:
+    """Pourquoi le détecteur ne marche pas, sans commande ni terme du moteur.
+
+    Même ordre que `DetectorStatus.reason` (le premier obstacle à lever) ; la
+    phrase technique, commande comprise, reste en `reasonDetail` pour l'expert.
+    """
+    if status is None:
+        return "aucun détecteur choisi"
+    if not status.known_backend:
+        return "module de détection absent de ce PC"
+    missing = list(status.missing_requirements or [])
+    if missing:
+        python_req = next((r for r in missing if r.startswith(_PYTHON_PREFIX)), "")
+        if python_req:
+            return (f"Python trop ancien sur ce PC "
+                    f"(version {python_req[len(_PYTHON_PREFIX):]} ou plus récente requise)")
+        packages = [r for r in missing if not r.startswith("python") and r != _HF_LOGIN]
+        if packages:
+            return MISSING_PACKAGES_TEXT + ", ".join(packages)
+        if _HF_LOGIN in missing:
+            return "accès au modèle à demander sur Hugging Face"
+    if not status.weights_present:
+        if status.spec.downloadable:
+            return "modèle à télécharger"
+        return "fichier du modèle introuvable sur ce PC"
+    return "prêt"
 
 class _DownloadWorker(QThread):
     progressed = Signal(int, int)
@@ -110,6 +160,8 @@ class _CompareWorker(QThread):
         reg = fd.registry()
         done = 0
         for detector_id in self._ids:
+            if self.isInterruptionRequested():
+                break
             status = reg.status(detector_id)
             if status is None:
                 continue
@@ -247,8 +299,57 @@ class DetectorController(QObject):
         return self._registry.is_available()
 
     @Property(str, notify=activeChanged)
+    def activeShortLabel(self):
+        """« Community Fish Detector 1.00 » : le nom lu sur la ligne de l'IA."""
+        spec = self._registry.active_spec()
+        return short_detector_label(spec.label) if spec else "aucun détecteur"
+
+    @Property(str, notify=activeChanged)
     def activeReason(self):
+        """Raison en mots de terrain (« Composants à installer sur ce PC : … »).
+
+        Quand le détecteur choisi ne peut pas tourner mais qu'un autre est
+        prêt sur ce PC, la phrase le nomme : la ligne « IA » et le panneau de
+        détection disent alors quoi faire, au lieu d'un simple « indisponible ».
+        """
+        status = self._active_status()
+        reason = plain_detector_reason(status)
+        if status is not None and status.usable:
+            return reason
+        suggested = self.suggestedLabel
+        if suggested:
+            return f"{reason}. {SUGGESTION_TEXT}{suggested}"
+        return reason
+
+    @Property(str, notify=activeChanged)
+    def suggestedId(self):
+        """Détecteur prêt à proposer quand l'actif ne peut pas tourner, sinon vide."""
+        status = self._active_status()
+        if status is not None and status.usable:
+            return ""
+        return self._registry.suggest(exclude=self._registry.active_id)
+
+    @Property(str, notify=activeChanged)
+    def suggestedLabel(self):
+        detector_id = self.suggestedId
+        spec = self._registry.spec(detector_id) if detector_id else None
+        return short_detector_label(spec.label) if spec else ""
+
+    @Slot()
+    def useSuggested(self):
+        """Bascule sur le détecteur proposé (geste « Utiliser … »)."""
+        detector_id = self.suggestedId
+        if detector_id:
+            self.setActive(detector_id)
+
+    @Property(str, notify=activeChanged)
+    def activeReasonDetail(self):
+        """La même raison pour l'expert, commande comprise (« pip install … »)."""
         return self._registry.unavailable_reason()
+
+    def _active_status(self):
+        active = self._registry.active_id
+        return self._registry.status(active) if active else None
 
     @Property(int, notify=modelsChanged)
     def installedCount(self):
@@ -294,13 +395,25 @@ class DetectorController(QObject):
             self.busyChanged.emit()
 
     def _refresh(self, *, quiet: bool = False) -> None:
-        self._models = [self._with_training_info(row) for row in self._registry.entries()]
+        self._models = [
+            self._with_plain_reason(self._with_training_info(row))
+            for row in self._registry.entries()
+        ]
         self._backends = self._registry.backend_report()
         self.modelsChanged.emit()
         self.activeChanged.emit()
         if not quiet:
             usable = sum(1 for m in self._models if m["usable"])
-            self._set_status(f"{usable} modele(s) pret(s) sur {len(self._models)}")
+            self._set_status(
+                f"{plural(usable, 'détecteur prêt', 'détecteurs prêts')} sur {len(self._models)}"
+            )
+
+    def _with_plain_reason(self, row: dict) -> dict:
+        """`reason` en mots de terrain ; la phrase du moteur en `reasonDetail`."""
+        row = dict(row)
+        row["reasonDetail"] = str(row.get("reason", ""))
+        row["reason"] = plain_detector_reason(self._registry.status(str(row.get("id", ""))))
+        return row
 
     # -- provenance des modeles maison -------------------------------------
 
@@ -379,7 +492,7 @@ class DetectorController(QObject):
             self._set_status(f"Modele inconnu : {detector_id}")
             return
         if not status.usable:
-            self._set_status(f"{status.spec.label} - {status.reason()}")
+            self._set_status(f"{status.spec.label} : {plain_detector_reason(status)}")
             return
         if self._registry.set_active(detector_id):
             self._refresh(quiet=True)
@@ -420,7 +533,10 @@ class DetectorController(QObject):
         self._set_busy(True)
         self._set_status(f"Telechargement de {status.spec.label}…")
 
-        worker = _DownloadWorker(detector_id, self)
+        # Fils sans parent Qt, attendus à la fermeture (`model_threads`) :
+        # détruits en marche avec ce contrôleur, ils tuaient le processus.
+        worker = _DownloadWorker(detector_id)
+        model_threads.keep(worker, stop=worker.cancel, label="le téléchargement d'un modèle")
         worker.progressed.connect(self._on_download_progress)
         worker.finished_ok.connect(self._on_download_ok)
         worker.failed.connect(self._on_download_failed)
@@ -477,9 +593,12 @@ class DetectorController(QObject):
         self._comparison = []
         self.comparisonChanged.emit()
         self._set_busy(True)
-        self._set_status(f"Comparaison de {len(targets)} modele(s) sur la frame courante…")
+        self._set_status(
+            f"Comparaison de {plural(len(targets), 'détecteur')} sur l'image affichée…"
+        )
 
-        worker = _CompareWorker(frame, float(conf), targets, self)
+        worker = model_threads.keep(_CompareWorker(frame, float(conf), targets),
+                                    label="la comparaison des détecteurs")
         worker.row_ready.connect(self._on_compare_row)
         worker.finished_all.connect(self._on_compare_done)
         worker.finished.connect(self._on_compare_finished)
@@ -491,7 +610,8 @@ class DetectorController(QObject):
         self.comparisonChanged.emit()
 
     def _on_compare_done(self, count: int):
-        self._set_status(f"Comparaison terminee - {count} modele(s) evalues")
+        self._set_status(f"Comparaison terminée : {plural(count, 'détecteur')} essayé"
+                         f"{'s' if count > 1 else ''}")
 
     def _on_compare_finished(self):
         self._compare_worker = None
@@ -520,7 +640,7 @@ class DetectorController(QObject):
         self._set_busy(True)
         self._set_status(f"Analyse de {label} : chargement et test d'inference…")
 
-        worker = _InspectWorker(detector_id, self)
+        worker = model_threads.keep(_InspectWorker(detector_id), label="l'analyse d'un modèle")
         worker.inspected.connect(self._on_inspection_ready)
         worker.finished.connect(self._on_inspection_finished)
         self._inspection_worker = worker
@@ -672,7 +792,10 @@ class DetectorController(QObject):
 
         self._set_busy(True)
         self._set_status(f"Installation de {' '.join(packages)}…")
-        worker = _PipInstallWorker(packages, self)
+        # pip va à son terme : un environnement à moitié installé serait pire
+        # qu'une fermeture qui attend.
+        worker = model_threads.keep(_PipInstallWorker(packages),
+                                    label="l'installation d'un composant")
         worker.line.connect(lambda text: self._set_status(text))
         worker.done.connect(self._on_install_done)
         worker.finished.connect(self._on_install_finished)

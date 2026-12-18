@@ -38,9 +38,12 @@ Item {
     property bool _primed: false
     property bool _primePending: false
 
+    // Le milieu de l'image : sur sa frontière exacte, le lecteur pouvait
+    // montrer l'image d'avant (essai Madagascar du 17/12/2026 : un décalage
+    // juste de -1 corrigé à tort en 0 à l'œil).
     function frameToMs(f) {
         const rate = fps > 0 ? fps : 30.0
-        return Math.round(f * 1000.0 / rate)
+        return Math.round((f + 0.5) * 1000.0 / rate)
     }
 
     function pathToUrl(path) {
@@ -54,10 +57,12 @@ Item {
         return "file:///" + normalized
     }
 
+    // L'image qui contient cet instant ; 1 ms de tolérance pour une position
+    // rendue au début de l'image, arrondie à la milliseconde d'avant.
     function msToFrame(ms) {
         const rate = fps > 0 ? fps : 30.0
         const maxF = Math.max(0, frameCount - 1)
-        return Math.max(0, Math.min(maxF, Math.round(ms * rate / 1000.0)))
+        return Math.max(0, Math.min(maxF, Math.floor((ms + 1) * rate / 1000.0)))
     }
 
     // Seek fiable - WMF applique mal position pendant play() sans pause brève.

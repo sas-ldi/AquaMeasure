@@ -40,9 +40,21 @@ _BOX_SAMPLES = 8
 class RectMapping:
     """Rectifie -> image affichee. Identite quand les deux espaces coincident."""
 
-    __slots__ = ("_map_x", "_map_y", "_map_w", "_map_h", "_sx", "_sy")
+    __slots__ = ("_map_x", "_map_y", "_map_w", "_map_h", "_sx", "_sy", "_display")
 
-    def __init__(self, map_x=None, map_y=None, frame_size=None):
+    def __init__(self, map_x=None, map_y=None, frame_size=None, display_affine=None):
+        # La video brute n'est plus posee sur le cadre de la mesure mais sur
+        # celui de l'image d'affichage « tout le champ » : pixel_affiche =
+        # a * pixel_mesure + b. Un point brut se place donc dans l'espace de
+        # travail de la vue en (brut - b) / a. None = pose directe (ancien
+        # comportement, et seul cas sans calibration).
+        self._display = None
+        if display_affine is not None:
+            ax, ay, bx, by = (float(v) for v in display_affine)
+            if ax <= 0 or ay <= 0:
+                raise ValueError("affinite d'affichage invalide")
+            if (ax, ay, bx, by) != (1.0, 1.0, 0.0, 0.0):
+                self._display = (ax, ay, bx, by)
         if map_x is None or map_y is None:
             self._map_x = None
             self._map_y = None
@@ -50,6 +62,7 @@ class RectMapping:
             self._map_h = 0
             self._sx = 1.0
             self._sy = 1.0
+            self._display = None
             return
         map_x = np.asarray(map_x, dtype=np.float32)
         map_y = np.asarray(map_y, dtype=np.float32)
@@ -185,4 +198,8 @@ class RectMapping:
         # dans l'espace de travail de l'overlay par le meme facteur.
         out[:, 0] /= self._sx
         out[:, 1] /= self._sy
+        if self._display is not None:
+            ax, ay, bx, by = self._display
+            out[:, 0] = (out[:, 0] - bx) / ax
+            out[:, 1] = (out[:, 1] - by) / ay
         return out

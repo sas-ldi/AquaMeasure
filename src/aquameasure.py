@@ -101,6 +101,15 @@ except ImportError:
 MIN_CALIB_CORNERS = 6
 # Appariement stéréo : recherche frame droite rf0 ± slack (meilleur nb d'IDs communs).
 MAX_SYNC_SLACK_FRAMES = 2
+# Aperçu de l'analyse : la dernière paire lue, au plus toutes les 250 ms
+# (par le temps, pas par le nombre d'images), en image réduite.
+CALIB_PREVIEW_INTERVAL_S = 0.25
+CALIB_PREVIEW_MAX_WIDTH = 960
+PREVIEW_LEFT = "left"
+PREVIEW_RIGHT = "right"
+# Images de contrôle d'une calibration : JPEG réduit, paires retenues seulement.
+VERIFY_IMAGE_MAX_WIDTH = 1280
+VERIFY_JPEG_QUALITY = 80
 # Seuils qualité stéréo (RMSE reprojection globale, pixels).
 STEREO_RMSE_EXCELLENT_PX = 2.0
 STEREO_RMSE_GOOD_PX = 5.0
@@ -364,12 +373,22 @@ def load_charuco_config() -> tuple[int, int, float, float, int]:
     return 5, 7, 49.5, 37.0, cv.aruco.DICT_5X5_50
 
 
+# Rectification de MESURE : alpha = 0 ne garde que des pixels valides, au prix
+# d'un recadrage. Tous les points, boîtes et mesures enregistrés sont en pixels
+# de cet espace : cette valeur ne doit jamais changer.
+STEREO_MEASURE_ALPHA = 0
+# Rectification d'AFFICHAGE : alpha = 1 garde tout le champ des caméras (bords
+# noirs compris). Mêmes rotations R1/R2, seules les matrices de projection
+# changent : les deux espaces sont reliés par une affinité exacte par caméra.
+STEREO_DISPLAY_ALPHA = 1
+
+
 def _stereo_rectification_dy_stats(mtx1, dist1, mtx2, dist2, R, T, image_size,
                                    imgpoints_left, imgpoints_right):
     """|ΔY| après rectification sur paires stéréo (px) - doit être ≪ 5 px."""
     w, h = image_size
     R1, R2, P1, P2, _, _, _ = cv.stereoRectify(
-        mtx1, dist1, mtx2, dist2, (w, h), R, T, alpha=0)
+        mtx1, dist1, mtx2, dist2, (w, h), R, T, alpha=STEREO_MEASURE_ALPHA)
     dys = []
     for l, r in zip(imgpoints_left, imgpoints_right):
         c1 = np.asarray(l, dtype=np.float32).reshape(-1, 1, 2)
@@ -394,7 +413,7 @@ def _ensure_stereo_rect_cache(mtx1, dist1, mtx2, dist2, R, T,
     if cache is None:
         cache = {}
     R1, R2, P1, P2, Q, _, _ = cv.stereoRectify(
-        mtx1, dist1, mtx2, dist2, (w, h), R, T, alpha=0)
+        mtx1, dist1, mtx2, dist2, (w, h), R, T, alpha=STEREO_MEASURE_ALPHA)
     map1x, map1y = cv.initUndistortRectifyMap(
         mtx1, dist1, R1, P1, (w, h), cv.CV_32FC1)
     map2x, map2y = cv.initUndistortRectifyMap(
@@ -405,6 +424,77 @@ def _ensure_stereo_rect_cache(mtx1, dist1, mtx2, dist2, R, T,
         'map1x': map1x, 'map1y': map1y, 'map2x': map2x, 'map2y': map2y,
     })
     return cache
+
+
+def _rect_display_affine(P_measure, P_display) -> tuple[float, float, float, float]:
+    """(ax, ay, bx, by) tel que pixel_affichage = a · pixel_mesure + b.
+
+    Les deux rectifications partagent la rotation (R1 ou R2) : un même rayon
+    se projette par K_mesure dans l'une et par K_affichage dans l'autre, d'où
+    u_aff = K_aff · K_mes⁻¹ · u_mes, affine par axe.
+    """
+    km = np.asarray(P_measure, dtype=np.float64)[:3, :3]
+    kd = np.asarray(P_display, dtype=np.float64)[:3, :3]
+    ax = float(kd[0, 0] / km[0, 0])
+    ay = float(kd[1, 1] / km[1, 1])
+    bx = float(kd[0, 2] - ax * km[0, 2])
+    by = float(kd[1, 2] - ay * km[1, 2])
+    return ax, ay, bx, by
+
+
+def _ensure_stereo_display_cache(mtx1, dist1, mtx2, dist2, R, T,
+                                 image_size, cache: dict | None = None) -> dict:
+    """Ajoute au cache de mesure la rectification « tout le champ » (affichage).
+
+    Clés ajoutées : 'disp_P1', 'disp_P2', 'disp_map1x', 'disp_map1y',
+    'disp_map2x', 'disp_map2y', 'disp_affine1', 'disp_affine2', et
+    'disp_roi1', 'disp_roi2' (rectangle englobant, en pixels d'affichage, de
+    l'image brute redressée : là où se trouve réellement le champ, le reste
+    est noir). Les cartes de mesure, P1/P2 et Q ne sont pas touchées : la
+    triangulation, la détection et tout ce qui est enregistré restent en
+    pixels alpha = 0.
+    """
+    cache = _ensure_stereo_rect_cache(
+        mtx1, dist1, mtx2, dist2, R, T, image_size, cache)
+    if 'disp_map1x' in cache:
+        return cache
+    w, h = image_size
+    _, _, P1d, P2d, _, _, _ = cv.stereoRectify(
+        mtx1, dist1, mtx2, dist2, (w, h), R, T, alpha=STEREO_DISPLAY_ALPHA)
+    # Rotations de la mesure, pas celles du second appel : c'est ce qui rend
+    # la relation entre les deux espaces exactement affine.
+    d1x, d1y = cv.initUndistortRectifyMap(
+        mtx1, dist1, cache['R1'], P1d, (w, h), cv.CV_32FC1)
+    d2x, d2y = cv.initUndistortRectifyMap(
+        mtx2, dist2, cache['R2'], P2d, (w, h), cv.CV_32FC1)
+    cache.update({
+        'disp_P1': P1d, 'disp_P2': P2d,
+        'disp_map1x': d1x, 'disp_map1y': d1y,
+        'disp_map2x': d2x, 'disp_map2y': d2y,
+        'disp_affine1': _rect_display_affine(cache['P1'], P1d),
+        'disp_affine2': _rect_display_affine(cache['P2'], P2d),
+        'disp_roi1': _rectified_field_bbox(mtx1, dist1, cache['R1'], P1d, (w, h)),
+        'disp_roi2': _rectified_field_bbox(mtx2, dist2, cache['R2'], P2d, (w, h)),
+    })
+    return cache
+
+
+def _rectified_field_bbox(mtx, dist, R_rect, P_rect, image_size,
+                          samples: int = 64) -> tuple[float, float, float, float]:
+    """(x0, y0, x1, y1) englobant le bord de l'image brute une fois redressé."""
+    w, h = image_size
+    t = np.linspace(0.0, 1.0, samples)
+    xs = np.concatenate([t * (w - 1), np.full(samples, w - 1.0),
+                         t[::-1] * (w - 1), np.zeros(samples)])
+    ys = np.concatenate([np.zeros(samples), t * (h - 1),
+                         np.full(samples, h - 1.0), t[::-1] * (h - 1)])
+    border = np.stack([xs, ys], axis=1).astype(np.float64).reshape(-1, 1, 2)
+    pts = cv.undistortPoints(border, mtx, dist, R=R_rect, P=P_rect).reshape(-1, 2)
+    x0 = float(np.clip(pts[:, 0].min(), 0.0, w))
+    y0 = float(np.clip(pts[:, 1].min(), 0.0, h))
+    x1 = float(np.clip(pts[:, 0].max(), 0.0, w))
+    y1 = float(np.clip(pts[:, 1].max(), 0.0, h))
+    return x0, y0, x1, y1
 
 
 def _triangulate_rect_pixels(left_pt, right_pt, P1, P2) -> np.ndarray:
@@ -572,6 +662,23 @@ def _n_calib_points(obj_pts) -> int:
     if obj_pts is None:
         return 0
     return int(np.asarray(obj_pts).reshape(-1, 3).shape[0])
+
+
+def _match_charuco_points(board, corners, ids):
+    """``board.matchImagePoints`` aux formes N×1×3 et N×1×2, toute version d'OpenCV.
+
+    OpenCV 4.x rend N×1×3 / N×1×2 ; OpenCV 5 rend N×3 / N×2, que
+    ``_validate_calib_points`` refusait (« objpoints shape invalide (6, 3) ») :
+    la calibration échouait après tout le scan. ``requirements.txt`` n'exclut
+    pas OpenCV 5, d'où une forme unique ici, pour tous les appelants.
+    """
+    obj_pts, img_pts = board.matchImagePoints(corners, ids)
+    if obj_pts is None:
+        return None, None
+    obj_pts = np.asarray(obj_pts, dtype=np.float32).reshape(-1, 1, 3)
+    if img_pts is not None:
+        img_pts = np.asarray(img_pts, dtype=np.float32).reshape(-1, 1, 2)
+    return obj_pts, img_pts
 
 
 def _filter_mono_calib_sets(objpoints, imgpoints, detected_info, min_corners, log_fn):
@@ -816,7 +923,7 @@ def _stereo_points_from_pair(left_e, right_e, board):
     matched_c1 = c1[idx1[sort1]]
     matched_c2 = c2[idx2[sort2]]
     matched_ids = common.reshape(-1, 1).astype(np.int32)
-    obj_pts, _ = board.matchImagePoints(matched_c1, matched_ids)
+    obj_pts, _ = _match_charuco_points(board, matched_c1, matched_ids)
     if obj_pts is None or _n_calib_points(obj_pts) < MIN_CALIB_CORNERS:
         return None
     return obj_pts, matched_c1, matched_c2
@@ -1053,25 +1160,40 @@ def _stereo_baseline_mm(T) -> float:
     return n if n > 1.0 else float(abs(T[0, 0]))
 
 
-# Baseline physique typique du banc (mm) - contrôle visuel après stereoCalibrate.
+# Ancienne interface seulement : le calcul actif compare à l'écartement réglé
+# (`nominal_mm`), jamais à cette plage.
 EXPECTED_BASELINE_MM = 800.0
 BASELINE_OK_MIN_MM = 600.0
 BASELINE_OK_MAX_MM = 1000.0
 
 
-def _stereo_extrinsics_summary(R, T, rmse_stereo=None, rmse_left=None, rmse_right=None):
-    """Texte lisible R/T + baseline pour logs et UI."""
+def _stereo_extrinsics_summary(R, T, rmse_stereo=None, rmse_left=None, rmse_right=None,
+                               nominal_mm=None):
+    """Texte lisible R/T + baseline pour logs et UI.
+
+    `nominal_mm` : écartement réglé pour ce calcul (calcul actif). Le journal
+    le cite avec l'écart, sans juger : le jugement est celui de la qualité
+    globale. Sans lui (ancienne interface), plage fixe d'origine.
+    """
     Rm = np.asarray(R, dtype=np.float64).reshape(3, 3)
     Tv = np.asarray(T, dtype=np.float64).reshape(-1)
     baseline = _stereo_baseline_mm(Tv)
-    if BASELINE_OK_MIN_MM <= baseline <= BASELINE_OK_MAX_MM:
-        b_tag = "OK"
-    elif 300 <= baseline <= 1500:
-        b_tag = "?"
+    if nominal_mm:
+        b_tag = ""
+        gap_pct = (baseline - float(nominal_mm)) / float(nominal_mm) * 100.0
+        head = (f"Écartement mesuré : {baseline:.1f} mm  "
+                f"(réglé {float(nominal_mm):.0f} mm, écart {gap_pct:+.1f} %)")
     else:
-        b_tag = "ANORMAL"
+        if BASELINE_OK_MIN_MM <= baseline <= BASELINE_OK_MAX_MM:
+            b_tag = "OK"
+        elif 300 <= baseline <= 1500:
+            b_tag = "?"
+        else:
+            b_tag = "ANORMAL"
+        head = (f"Baseline ‖T‖ : {baseline:.1f} mm  "
+                f"(attendu ≈ {EXPECTED_BASELINE_MM:.0f} mm) [{b_tag}]")
     lines = [
-        f"Baseline ‖T‖ : {baseline:.1f} mm  (attendu ≈ {EXPECTED_BASELINE_MM:.0f} mm) [{b_tag}]",
+        head,
         f"T (mm) : Tx={Tv[0]:+.2f}  Ty={Tv[1]:+.2f}  Tz={Tv[2]:+.2f}",
         "R :",
         f"  [{Rm[0,0]:8.5f} {Rm[0,1]:8.5f} {Rm[0,2]:8.5f}]",
@@ -1395,6 +1517,14 @@ def _roi_to_pixels(roi, w: int, h: int):
     return x0, y0, x1, y1
 
 
+def _zone_means(gray) -> np.ndarray:
+    """Luminosité moyenne de chaque zone de la grille fixe, ligne par ligne."""
+    small = cv.resize(gray, (FLASH_GRID_COLS * FLASH_ZONE_PX, FLASH_GRID_ROWS * FLASH_ZONE_PX),
+                      interpolation=cv.INTER_AREA)
+    return small.reshape(FLASH_GRID_ROWS, FLASH_ZONE_PX, FLASH_GRID_COLS, FLASH_ZONE_PX).mean(
+        axis=(1, 3), dtype=np.float64).ravel()
+
+
 def detect_flash_frame(video_path: str,
                        search_center_s: float = 0.0,
                        window_s: float = 5.0,
@@ -1402,7 +1532,8 @@ def detect_flash_frame(video_path: str,
                        log_fn=None,
                        progress_fn=None,
                        progress_start: int = 0,
-                       progress_end: int = 100):
+                       progress_end: int = 100,
+                       zones: bool = False):
     """Détecte la frame du flash dans une fenêtre temporelle précise.
 
     Lit TOUTES les frames entre [center - window, center + window] pour une
@@ -1411,6 +1542,10 @@ def detect_flash_frame(video_path: str,
     mesurée que dans ce cadre - plus robuste quand le flash est toujours
     localisé dans la même zone de l'image.
     Retourne (flash_frame_idx, indices_array, brightness_array).
+    Avec ``zones``, un quatrième élément : la luminosité de chaque zone d'une
+    grille fixe (`FLASH_GRID_*`), tableau (images, zones), ou None quand un
+    cadre a servi. Une lampe petite dans l'image ne pèse rien dans la moyenne
+    entière ; `assess_flash_sync` juge alors sa zone.
     """
     cap   = cv.VideoCapture(video_path)
     total = int(cap.get(cv.CAP_PROP_FRAME_COUNT))
@@ -1429,7 +1564,7 @@ def detect_flash_frame(video_path: str,
                f"({(end - start) / fps:.1f} s à {fps:.0f} fps)")
 
     cap.set(cv.CAP_PROP_POS_FRAMES, start)
-    indices, brightness = [], []
+    indices, brightness, grid = [], [], []
     n_frames = max(end - start, 1)
     roi_px   = None   # bornes pixel calculées sur la 1re frame lue
 
@@ -1454,6 +1589,8 @@ def detect_flash_frame(video_path: str,
             region = gray
         indices.append(i)
         brightness.append(float(np.mean(region)))
+        if zones and roi_px is None:
+            grid.append(_zone_means(gray))
         if progress_fn:
             pct = progress_start + int(
                 (i - start) / n_frames * (progress_end - progress_start))
@@ -1478,11 +1615,276 @@ def detect_flash_frame(video_path: str,
         log_fn(f"  Flash frame : {flash_frame}  "
                f"(t={flash_frame / fps:.2f}s  |  "
                f"Δluminosité +{db[edge_pos]:.1f})")
+    if zones:
+        return flash_frame, idx, b, (np.array(grid, dtype=float) if grid else None)
     return flash_frame, idx, b
 
 
+# ── Confiance de la détection du flash ───────────────────────────────────────
+# Retour terrain du 07/12/2026 : sur deux copies sans flash, le front montant
+# le plus fort de chaque vidéo (du bruit) donnait « −18 images » en vert, et
+# la calibration était ensuite rejetée. Un flash est un éclair : une montée
+# franche (en une ou deux images) bien au-dessus du bruit d'une image à
+# l'autre, puis un retour à la lumière d'avant en moins de quelques
+# secondes, vu dans les deux vidéos avec une durée comparable.
+FLASH_SHARP_MIN = 6.0         # montée / bruit : en dessous, pas d'éclair
+FLASH_SHARP_SURE = 8.0        # montée / bruit pour un flash net
+FLASH_DISTINCT_RATIO = 1.5    # le flash retenu dépasse l'éclair suivant de 50 %
+FLASH_WIDTH_SIMILAR = 0.5     # durées des deux éclairs : la plus courte ≥ 50 % de l'autre
+FLASH_RETURN_MAX_S = 3.0      # l'éclair retombe en moins de 3 s
+FLASH_BASE_S = 0.5            # lumière d'avant : médiane sur 0,5 s
+FLASH_MAX_CANDIDATES = 24     # par sorte : vrais éclairs, autres changements de lumière
+FLASH_SCAN_EDGES = 400        # fronts examinés au plus, du plus fort au plus faible
+FLASH_NOISE_FLOOR = 0.01      # luminosité moyenne : jamais un bruit nul
+FLASH_FLAT_NEUTRAL = 0.75     # palier de moins de trois images
+# Forme d'un vrai éclair (relecture du 07/12/2026 : sur runcam 0045/0047 à
+# ± 15 s, une personne qui passe devant les caméras donnait « sûr » −15) :
+# lumière stable avant, montée et descente en quelques images, retour.
+FLASH_EDGE_S = 0.1            # montée ou descente en 0,1 s (3 images au moins)
+FLASH_EDGE_MIN_FRAMES = 3
+FLASH_PRE_STABLE = 0.3        # avant l'éclair, la lumière varie de moins de 30 % de l'éclair
+FLASH_TOP_SHARE = 0.8         # « en haut » : au-dessus de 80 % de l'éclair
+FLASH_MAX_PROPOSALS = 3       # propositions montrées quand il faut vérifier
+# Essai Madagascar du 17/12/2026 : la lampe de la mire tient dans 4 % de
+# l'image, la moyenne entière ne bouge pas (« Flash non trouvé »). La
+# luminosité se mesure aussi par zones ; celle au front le plus franc sert.
+FLASH_GRID_COLS = 8           # grille fixe 8 × 6 sur l'image entière
+FLASH_GRID_ROWS = 6
+FLASH_ZONE_PX = 16            # côté d'une zone dans l'image réduite avant moyenne
+FLASH_ZONE_AMP_MIN = 2.0      # éclair d'une zone : au moins 2 niveaux de gris
+
+FLASH_LEVEL_SURE = "sur"
+FLASH_LEVEL_CHECK = "a_verifier"
+FLASH_LEVEL_MISSING = "introuvable"
+
+
+def _flash_candidates(idx, b, fps: float) -> list[dict]:
+    """Éclairs plausibles d'une courbe de luminosité, du plus franc au moins franc."""
+    b = np.asarray(b, dtype=float)
+    idx = np.asarray(idx, dtype=int)
+    n = len(b)
+    if n < 4:
+        return []
+    db = np.diff(b)
+    noise = max(float(np.median(np.abs(db - np.median(db)))) * 1.4826, FLASH_NOISE_FLOOR)
+    fps = float(fps) if fps and fps > 0 else 30.0
+    base_len = max(2, int(round(FLASH_BASE_S * fps)))
+    ret_len = max(3, int(round(FLASH_RETURN_MAX_S * fps)))
+    order = np.argsort(db)[::-1]
+    out: list[dict] = []
+    taken: list[int] = []
+    kept = {True: 0, False: 0}
+    for k in order[:FLASH_SCAN_EDGES]:
+        k = int(k)
+        if db[k] <= 0:
+            break
+        if any(abs(k - t) <= 2 for t in taken):
+            continue
+        # Montée sur une ou deux images (exposition à cheval sur deux images).
+        rise = float(db[k])
+        if k + 1 < len(db) and db[k + 1] > 0:
+            rise = max(rise, float(db[k] + db[k + 1]))
+        if k - 1 >= 0 and db[k - 1] > 0:
+            rise = max(rise, float(db[k - 1] + db[k]))
+        sharp = rise / noise
+        if sharp < FLASH_SHARP_MIN:
+            continue
+        s = k + 1
+        # Front au bord de la fenêtre : impossible de voir l'éclair retomber.
+        if s >= n - 2 or k < 1:
+            continue
+        base = float(np.median(b[max(0, k - base_len):k + 1]))
+        hi = float(b[s:min(n, s + 3)].max())
+        amp = hi - base
+        if amp <= 0:
+            continue
+        end = None
+        for j in range(s + 1, min(n, s + ret_len)):
+            if b[j] < base + amp / 2:
+                end = j
+                break
+        if end is None:
+            continue
+        taken.append(k)
+        shaped = _flash_shape_ok(b, k, s, end, fps)
+        # Un petit vrai flash reste en lice dans une longue fenêtre agitée.
+        if kept[shaped] >= FLASH_MAX_CANDIDATES:
+            continue
+        kept[shaped] += 1
+        # Un flash éclaire à niveau constant ; un poisson qui passe fait une
+        # bosse. Palier trop court pour en juger : valeur neutre.
+        plateau = b[s:end]
+        # Étendue de 10 % à 90 % : les images de la montée et de la descente
+        # ne comptent pas.
+        flat = (max(0.0, 1.0 - float(np.percentile(plateau, 90) - np.percentile(plateau, 10)) / amp)
+                if len(plateau) >= 3 else FLASH_FLAT_NEUTRAL)
+        out.append({
+            "frame": int(idx[s]),
+            "sharp": round(sharp, 2),
+            "amp": round(amp, 3),
+            "width_s": (end - s) / fps,
+            "flat": round(flat, 2),
+            "shaped": bool(shaped),
+        })
+        if min(kept.values()) >= FLASH_MAX_CANDIDATES:
+            break
+    out.sort(key=lambda c: c["sharp"], reverse=True)
+    return out
+
+
+def _flash_shape_ok(b, k: int, s: int, end: int, fps: float) -> bool:
+    """Le front en `k` a-t-il la forme d'un éclair ?
+
+    Lumière stable juste avant, montée jusqu'en haut en quelques images,
+    descente sous la moitié en quelques images : une rampe (quelqu'un qui
+    passe, la lumière qui change) ne l'a pas.
+    """
+    db = np.diff(b)
+    edge = max(FLASH_EDGE_MIN_FRAMES, int(round(FLASH_EDGE_S * fps)))
+    r0 = k
+    while r0 - 1 >= 0 and k - r0 < 2 and db[r0 - 1] > 0.25 * db[k]:
+        r0 -= 1
+    pre = b[max(0, r0 - edge):r0 + 1]
+    level = float(np.median(pre))
+    hi = float(b[s:min(len(b), s + edge)].max())
+    amp = hi - level
+    if amp <= 0 or float(pre.max() - pre.min()) > FLASH_PRE_STABLE * amp:
+        return False
+    top = level + FLASH_TOP_SHARE * amp
+    high = [t for t in range(r0, end) if b[t] >= top]
+    if not high:
+        return False
+    rise_frames = high[0] - r0
+    fall_frames = end - high[-1]
+    return rise_frames <= edge and fall_frames <= edge
+
+
+def _flash_flags(level: str) -> dict:
+    return {"level": level, "is_sure": level == FLASH_LEVEL_SURE,
+            "is_check": level == FLASH_LEVEL_CHECK, "is_missing": level == FLASH_LEVEL_MISSING}
+
+
+def _width_similarity(a: dict, b: dict, fps_a: float, fps_b: float) -> float:
+    # Une image de marge : un éclair d'une image vaut un éclair de deux.
+    wa = a["width_s"] + 1.0 / max(fps_a, 1.0)
+    wb = b["width_s"] + 1.0 / max(fps_b, 1.0)
+    return min(wa, wb) / max(wa, wb)
+
+
+def _franc_zone(idx, zones, fps: float):
+    """Zone de la grille au front le plus franc (un éclair de bonne forme), ou None."""
+    best_k, best = None, 0.0
+    for k in range(zones.shape[1]):
+        for c in _flash_candidates(idx, zones[:, k], fps):
+            if c["shaped"] and c["amp"] >= FLASH_ZONE_AMP_MIN:
+                if c["sharp"] > best:
+                    best_k, best = k, c["sharp"]
+                break
+    return best_k
+
+
+def assess_flash_sync(idx_l, b_l, idx_r, b_r, fps_l: float, fps_r: float,
+                      zones_l=None, zones_r=None) -> dict:
+    """Juge les deux vidéos : l'image entière, sinon la zone la plus franche.
+
+    ``zones_l`` / ``zones_r`` (`detect_flash_frame(zones=True)`) : quand l'image
+    entière ne donne pas un flash sûr, chaque vidéo est rejugée sur sa zone
+    au front le plus franc, avec les mêmes critères. Seul un flash sûr est
+    repris d'une zone ; ``zones`` dit alors lesquelles (None = image entière)
+    et ``curves`` porte les deux courbes jugées.
+    """
+    whole = _assess_curves(idx_l, b_l, idx_r, b_r, fps_l, fps_r)
+    whole["zones"] = {"left": None, "right": None}
+    whole["curves"] = (b_l, b_r)
+    if whole["is_sure"]:
+        return whole
+    kl = _franc_zone(idx_l, zones_l, fps_l) if zones_l is not None else None
+    kr = _franc_zone(idx_r, zones_r, fps_r) if zones_r is not None else None
+    if kl is None and kr is None:
+        return whole
+    cl = zones_l[:, kl] if kl is not None else b_l
+    cr = zones_r[:, kr] if kr is not None else b_r
+    zoned = _assess_curves(idx_l, cl, idx_r, cr, fps_l, fps_r)
+    if not zoned["is_sure"] or any(
+            k is not None and zoned["details"][side]["amp"] < FLASH_ZONE_AMP_MIN
+            for side, k in (("left", kl), ("right", kr))):
+        return whole
+    zoned["zones"] = {"left": kl, "right": kr}
+    zoned["curves"] = (cl, cr)
+    return zoned
+
+
+def _assess_curves(idx_l, b_l, idx_r, b_r, fps_l: float, fps_r: float) -> dict:
+    """Juge les deux courbes : flash sûr, à vérifier ou introuvable.
+
+    Rend ``level`` (``FLASH_LEVEL_*``) et ses trois drapeaux ``is_sure``,
+    ``is_check``, ``is_missing`` (l'interface les lit sans importer ce
+    module, qui charge PyQt6), ``left_frame`` / ``right_frame`` (None si
+    introuvable), ``offset`` (droite − gauche), ``missing`` (côtés sans
+    éclair : « gauche », « droite »), ``reasons`` (ce qui rend le résultat
+    douteux, en mots simples) et ``proposals`` (à vérifier : jusqu'à
+    `FLASH_MAX_PROPOSALS` paires d'images, la plus probable d'abord).
+    """
+    cl = _flash_candidates(idx_l, b_l, fps_l)
+    cr = _flash_candidates(idx_r, b_r, fps_r)
+    missing = [side for side, c in (("gauche", cl), ("droite", cr)) if not c]
+    if missing:
+        return {**_flash_flags(FLASH_LEVEL_MISSING), "left_frame": None, "right_frame": None,
+                "offset": None, "missing": missing, "reasons": [],
+                "details": {"left": cl[:3], "right": cr[:3]}}
+    # Cohérence : le même éclair dans les deux vidéos a une durée comparable.
+    # Chaque éclair compte par rapport au plus franc de sa vidéo (un petit
+    # flash dans une scène agitée vaut un grand flash dans une scène calme),
+    # par la ressemblance des durées et par la régularité du palier.
+    # Une paire dont un des deux fronts n'a pas la forme d'un éclair ne passe
+    # devant qu'à défaut de mieux.
+    top_l, top_r = cl[0]["sharp"], cr[0]["sharp"]
+    pairs = []
+    for a in cl:
+        for c in cr:
+            sim = _width_similarity(a, c, fps_l, fps_r)
+            score = ((a["sharp"] / top_l) * (c["sharp"] / top_r) * sim * sim
+                     * a["flat"] * c["flat"])
+            shaped = a["shaped"] and c["shaped"]
+            pairs.append((shaped, score, a, c, sim))
+    # D'abord les paires de deux vrais éclairs, quelle que soit leur force.
+    pairs.sort(key=lambda p: (p[0], p[1]), reverse=True)
+    _, _, a, c, sim = pairs[0]
+    reasons = []
+
+    def distinct(chosen, cands):
+        # Tout autre changement de lumière compte, éclair ou non : une
+        # personne qui passe plus fort que le flash rend le choix douteux.
+        others = [x["sharp"] for x in cands if x is not chosen]
+        return not others or chosen["sharp"] >= FLASH_DISTINCT_RATIO * max(others)
+
+    for side, chosen, cands in (("gauche", a, cl), ("droite", c, cr)):
+        if not chosen["shaped"]:
+            reasons.append(f"pas un vrai éclair sur la vidéo {side} (lumière qui monte ou baisse lentement)")
+        elif chosen["sharp"] < FLASH_SHARP_SURE:
+            reasons.append(f"éclair faible sur la vidéo {side}")
+        elif not distinct(chosen, cands):
+            reasons.append(f"autre changement de lumière comparable sur la vidéo {side}")
+    if sim < FLASH_WIDTH_SIMILAR:
+        reasons.append("les deux éclairs n'ont pas la même durée")
+    level = FLASH_LEVEL_CHECK if reasons else FLASH_LEVEL_SURE
+    proposals = []
+    for _, _, pa, pc, _ in pairs:
+        offset = int(pc["frame"]) - int(pa["frame"])
+        if any(abs(offset - q["offset"]) <= 1 for q in proposals):
+            continue
+        proposals.append({"left_frame": int(pa["frame"]), "right_frame": int(pc["frame"]),
+                          "offset": offset})
+        if len(proposals) >= FLASH_MAX_PROPOSALS:
+            break
+    return {**_flash_flags(level), "left_frame": int(a["frame"]), "right_frame": int(c["frame"]),
+            "offset": int(c["frame"]) - int(a["frame"]), "missing": [], "reasons": reasons,
+            "proposals": proposals if level == FLASH_LEVEL_CHECK else proposals[:1],
+            "details": {"left": a, "right": c, "similarity": round(sim, 2)}}
+
+
 def _draw_brightness_curves(idx_l, b_l, idx_r, b_r,
-                             flash_l: int, flash_r: int) -> np.ndarray:
+                             flash_l: int | None, flash_r: int | None) -> np.ndarray:
     """Génère une image BGR montrant les deux courbes de luminosité et les
     frames de flash détectées."""
     W, H    = 960, 180
@@ -1495,9 +1897,12 @@ def _draw_brightness_curves(idx_l, b_l, idx_r, b_r,
 
     total_max = max(int(idx_l[-1]) if len(idx_l) else 1,
                     int(idx_r[-1]) if len(idx_r) else 1)
+    # Flash trouvé à la fin d'une longue vidéo : la fenêtre lue, pas la vidéo.
+    first = min(int(idx_l[0]) if len(idx_l) else 0, int(idx_r[0]) if len(idx_r) else 0)
+    span = max(total_max - first, 1)
 
     def to_xy(idx_arr, b_arr):
-        x = (idx_arr / total_max * (W - 2 * pad) + pad).astype(int)
+        x = ((idx_arr - first) / span * (W - 2 * pad) + pad).astype(int)
         y = (H - pad - (b_arr - b_min) / b_range * (H - 2 * pad)).astype(int)
         return np.clip(x, 0, W - 1), np.clip(y, 0, H - 1)
 
@@ -1512,12 +1917,14 @@ def _draw_brightness_curves(idx_l, b_l, idx_r, b_r,
     for i in range(1, len(xr)):
         cv.line(img, (xr[i - 1], yr[i - 1]), (xr[i], yr[i]), col_r, 1, cv.LINE_AA)
 
-    # Lignes verticales flash
+    # Lignes verticales flash (aucune quand le flash n'est pas trouvé)
     for frame_no, col, label in [
-        (flash_l, col_l, f"L:{flash_l}"),
-        (flash_r, col_r, f"R:{flash_r}"),
+        (flash_l, col_l, f"G:{flash_l}"),
+        (flash_r, col_r, f"D:{flash_r}"),
     ]:
-        fx = int(frame_no / total_max * (W - 2 * pad) + pad)
+        if frame_no is None:
+            continue
+        fx = int((frame_no - first) / span * (W - 2 * pad) + pad)
         cv.line(img, (fx, 0), (fx, H), col, 2, cv.LINE_AA)
         cv.putText(img, label, (fx + 4, 22),
                    cv.FONT_HERSHEY_SIMPLEX, 0.45, col, 1, cv.LINE_AA)
@@ -1525,9 +1932,9 @@ def _draw_brightness_curves(idx_l, b_l, idx_r, b_r,
     # Légendes
     font = cv.FONT_HERSHEY_SIMPLEX
     cv.rectangle(img, (pad, H - 20), (pad + 14, H - 8), col_l, -1)
-    cv.putText(img, "Left",  (pad + 18, H - 8), font, 0.40, (180, 180, 240), 1)
-    cv.rectangle(img, (pad + 60, H - 20), (pad + 74, H - 8), col_r, -1)
-    cv.putText(img, "Right", (pad + 78, H - 8), font, 0.40, (150, 220, 150), 1)
+    cv.putText(img, "Gauche", (pad + 18, H - 8), font, 0.40, (180, 180, 240), 1)
+    cv.rectangle(img, (pad + 76, H - 20), (pad + 90, H - 8), col_r, -1)
+    cv.putText(img, "Droite", (pad + 94, H - 8), font, 0.40, (150, 220, 150), 1)
 
     return img
 
@@ -1731,8 +2138,8 @@ def calibrate_charuco(image_paths, squares_x, squares_y,
                 gray, board, detector)
             if charuco_ids is None or len(charuco_ids) < MIN_CALIB_CORNERS:
                 continue
-            obj_pts, img_pts = board.matchImagePoints(
-                charuco_corners, charuco_ids)
+            obj_pts, img_pts = _match_charuco_points(
+                board, charuco_corners, charuco_ids)
             if obj_pts is None or _n_calib_points(obj_pts) < MIN_CALIB_CORNERS:
                 continue
             objpoints.append(obj_pts)
@@ -1880,7 +2287,7 @@ def stereo_calibrate_charuco(mtx1, dist1, mtx2, dist2,
         matched_c2 = c2[idx2[sort2]]
         matched_ids = common_ids.reshape(-1, 1).astype(np.int32)
 
-        obj_pts, _ = board.matchImagePoints(matched_c1, matched_ids)
+        obj_pts, _ = _match_charuco_points(board, matched_c1, matched_ids)
         if obj_pts is None or _n_calib_points(obj_pts) < MIN_CALIB_CORNERS:
             continue
 
@@ -3297,7 +3704,7 @@ def _save_charuco_detection_entry(frame, fidx, folder, board, detector, det_cach
     charuco_corners, charuco_ids, _ = detect_fn(gray, board, detector)
     if charuco_ids is None or len(charuco_ids) < MIN_CALIB_CORNERS:
         return None
-    obj_pts, img_pts = board.matchImagePoints(charuco_corners, charuco_ids)
+    obj_pts, img_pts = _match_charuco_points(board, charuco_corners, charuco_ids)
     if obj_pts is None or _n_calib_points(obj_pts) < MIN_CALIB_CORNERS:
         return None
     name = os.path.join(folder, f"frame_{fidx:06d}.jpg")
@@ -3315,6 +3722,63 @@ def _save_charuco_detection_entry(frame, fidx, folder, board, detector, det_cach
     return entry
 
 
+class _Throttle:
+    """Laisse passer au plus un appel par intervalle, mesuré par le temps."""
+
+    def __init__(self, interval_s: float, clock=time.monotonic):
+        self._interval = float(interval_s)
+        self._clock = clock
+        self._last = None
+
+    def due(self) -> bool:
+        now = self._clock()
+        if self._last is not None and now - self._last < self._interval:
+            return False
+        self._last = now
+        return True
+
+
+def _calib_preview_image(frame, entry=None, max_width: int = CALIB_PREVIEW_MAX_WIDTH):
+    """Image réduite d'une vue, coins de la mire dessinés quand elle y est vue.
+
+    Les coins viennent de la détection déjà faite (`entry`) : l'aperçu ne
+    relance jamais de détection.
+    """
+    h, w = frame.shape[:2]
+    scale = min(1.0, float(max_width) / float(max(1, w)))
+    if scale < 1.0:
+        out = cv.resize(frame, (max(1, int(round(w * scale))), max(1, int(round(h * scale)))),
+                        interpolation=cv.INTER_AREA)
+    else:
+        out = frame.copy()
+    if entry is not None:
+        # Un point par coin reconnu : lisible à la taille de l'aperçu (les
+        # numéros d'OpenCV se chevauchaient sur la mire).
+        radius = max(3, out.shape[1] // 240)
+        for x, y in (entry['corners'].reshape(-1, 2) * scale):
+            cv.circle(out, (int(round(x)), int(round(y))), radius, (80, 255, 0), -1, cv.LINE_AA)
+    return out
+
+
+def _write_verify_images(verify_dir, pairs) -> int:
+    """Images de contrôle : une par vue de chaque paire retenue, écrite une
+    fois, en JPEG réduit. Celles d'un calcul précédent sont retirées."""
+    for pattern in ('*.png', '*.jpg'):
+        for old in glob.glob(os.path.join(verify_dir, pattern)):
+            os.remove(old)
+    written = 0
+    for i, pair in enumerate(pairs):
+        for side, item in zip((PREVIEW_LEFT, PREVIEW_RIGHT), pair):
+            frame = cv.imread(item['path'], 1)
+            if frame is None:
+                continue
+            out_path = os.path.join(verify_dir, f"{side}_{i:04d}.jpg")
+            if cv.imwrite(out_path, _calib_preview_image(frame, item, VERIFY_IMAGE_MAX_WIDTH),
+                          [cv.IMWRITE_JPEG_QUALITY, VERIFY_JPEG_QUALITY]):
+                written += 1
+    return written
+
+
 def _scan_stereo_coupled_v2(
         left_video, right_video,
         t0, t1, sync_delta,
@@ -3330,11 +3794,18 @@ def _scan_stereo_coupled_v2(
         frame_preview_fn,
         prog_start: int = 10,
         prog_end: int = 55,
-        scan_counts_fn=None) -> tuple[list, list, dict]:
+        scan_counts_fn=None,
+        scan_position_fn=None,
+        preview_clock=time.monotonic) -> tuple[list, list, dict]:
     """Scan couplé G/D avec pas variable (stride idle + fenêtre dense après hit).
 
     En rafale (mire détectée), le pas passe à dense_stride (1 = chaque frame,
     3 = 1 frame sur 3) tout en gardant G/D couplés via le même grab/grab.
+
+    Aperçu : la dernière paire lue, chaque image de son côté
+    (`frame_preview_fn((image, libellé, côté))`), et `scan_position_fn(image
+    gauche, dernière image gauche)`, au plus toutes les
+    `CALIB_PREVIEW_INTERVAL_S` ; la droite suit par `sync_delta`.
     """
     cap_l = cv.VideoCapture(left_video)
     cap_r = cv.VideoCapture(right_video)
@@ -3387,6 +3858,11 @@ def _scan_stereo_coupled_v2(
     dense_st = max(1, int(dense_stride))
     t_scan_start = time.monotonic()
     _last_counts_emit = 0
+    preview_gate = _Throttle(CALIB_PREVIEW_INTERVAL_S, preview_clock)
+
+    def _emit_position(left_frame: int) -> None:
+        if scan_position_fn:
+            scan_position_fn(int(left_frame), int(t1))
 
     def _maybe_emit_scan_counts(force: bool = False) -> None:
         nonlocal _last_counts_emit
@@ -3460,29 +3936,11 @@ def _scan_stereo_coupled_v2(
         elif dense_remaining > 0:
             dense_remaining -= 1
 
-        if probed % 40 == 0:
+        if preview_gate.due():
             _maybe_emit_scan_counts(force=True)
-            for side, frame, fidx, entry in (
-                    ("Gauche", frame_l, lf, el),
-                    ("Droite", frame_r, rf, er)):
-                prev = frame.copy()
-                n_ch = len(entry['ids']) if entry is not None else 0
-                if entry is not None:
-                    cv.aruco.drawDetectedCornersCharuco(
-                        prev, entry['corners'], entry['ids'])
-                else:
-                    gray_p = cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
-                    cc_p, ci_p, _ = _detect_charuco_fast(
-                        gray_p, board_chk, detector_chk)
-                    if ci_p is not None and len(ci_p) > 0:
-                        n_ch = len(ci_p)
-                        cv.aruco.drawDetectedCornersCharuco(prev, cc_p, ci_p)
-                cv.putText(prev,
-                           f"{side} {fidx} | ChArUco={n_ch}",
-                           (10, 30), cv.FONT_HERSHEY_SIMPLEX, 0.75,
-                           (0, 255, 80) if n_ch >= MIN_CALIB_CORNERS else (0, 80, 255),
-                           2, cv.LINE_AA)
-                frame_preview_fn((prev, f"{side} - {fidx}/{t1}"))
+            frame_preview_fn((_calib_preview_image(frame_l, el), "Caméra gauche", PREVIEW_LEFT))
+            frame_preview_fn((_calib_preview_image(frame_r, er), "Caméra droite", PREVIEW_RIGHT))
+            _emit_position(lf)
 
         _maybe_emit_scan_counts()
 
@@ -3507,6 +3965,8 @@ def _scan_stereo_coupled_v2(
             f"(G {t0}→{t1}, D {r0}→{t1 + sync_delta}).")
     stats['scan_duration_s'] = round(time.monotonic() - t_scan_start, 1)
     _maybe_emit_scan_counts(force=True)
+    if probed:
+        _emit_position(min(t, t1))
     cap_l.release()
     cap_r.release()
     return left_paths, right_paths, stats
@@ -3579,10 +4039,99 @@ def _load_calib_timeline(log_fn, progress_fn, left_video, right_video):
     }
 
 
+def _charuco_orientation_frames(left_video, right_video, t_start, t_end,
+                                sync_delta, per_camera=4):
+    """Images de test (niveaux de gris) réparties sur la plage, deux caméras."""
+    grays = []
+    n = max(1, int(per_camera))
+    span = max(0, int(t_end) - int(t_start))
+    times = sorted({int(t_start) + (span * i) // n for i in range(n)})
+    for video, offset in ((left_video, 0), (right_video, int(sync_delta))):
+        if not video:
+            continue
+        cap = cv.VideoCapture(video)
+        try:
+            for t in times:
+                cap.set(cv.CAP_PROP_POS_FRAMES, max(0, t + offset))
+                ok, frame = cap.read()
+                if ok and frame is not None:
+                    grays.append(cv.cvtColor(frame, cv.COLOR_BGR2GRAY))
+        finally:
+            cap.release()
+    return grays
+
+
+def _pick_charuco_orientation(grays, squares_x, squares_y,
+                              square_length_mm, marker_length_mm,
+                              aruco_dict_id):
+    """Grille saisie ou grille inversée (X↔Y) : celle qui voit la mire.
+
+    Le terrain compte les cases de la mire tenue en paysage, OpenCV attend
+    le sens du fichier imprimé : la grille inversée ne donne aucun coin.
+    L'inversée n'est retenue que si elle donne nettement plus de coins
+    (au moins MIN_CALIB_CORNERS, et plus du double de la saisie).
+    Retourne (squares_x, squares_y, coins_saisie, coins_inversee).
+    """
+    if squares_x == squares_y or not grays:
+        return squares_x, squares_y, 0, 0
+    counts = []
+    for sx, sy in ((squares_x, squares_y), (squares_y, squares_x)):
+        board, detector, _ = _make_charuco(
+            sx, sy, square_length_mm, marker_length_mm, aruco_dict_id)
+        total = 0
+        for gray in grays:
+            _, ids, _ = _detect_charuco_fast(gray, board, detector)
+            total += len(ids) if ids is not None else 0
+        counts.append(total)
+    n_typed, n_swapped = counts
+    if n_swapped >= MIN_CALIB_CORNERS and n_swapped > 2 * n_typed:
+        return squares_y, squares_x, n_typed, n_swapped
+    return squares_x, squares_y, n_typed, n_swapped
+
+
+def _charuco_orientation_message(squares_x, squares_y):
+    return f"Mire reconnue en {squares_x} × {squares_y} (sens du fichier imprimé)"
+
+
+def _adopt_charuco_orientation(worker, grays, where):
+    """Bascule la grille du passage si l'inversée voit nettement mieux la mire."""
+    sx, sy, n_typed, n_swapped = _pick_charuco_orientation(
+        grays, worker.squares_x, worker.squares_y,
+        worker.square_length_mm, worker.marker_length_mm, worker.aruco_dict_id)
+    if (sx, sy) == (worker.squares_x, worker.squares_y):
+        return False
+    worker.log.emit(
+        f"  [!] {where} : grille saisie {worker.squares_x}×{worker.squares_y} "
+        f"→ {n_typed} coins, inversée {sx}×{sy} → {n_swapped} coins.")
+    message = _charuco_orientation_message(sx, sy)
+    worker.log.emit(f"  [!] {message} - grille adoptée pour ce passage.")
+    worker.live_status.emit(message)
+    worker.squares_x, worker.squares_y = sx, sy
+    return True
+
+
+def _charuco_known_grids(squares_x, squares_y):
+    """Grilles à essayer en plus du balayage : saisie, mires du projet, inverses."""
+    settings = sys.modules.get("src.controllers.settings_controller")
+    presets = getattr(settings, "CHARUCO_PRESETS", {}) or {}
+    grids = [(squares_x, squares_y)] + [tuple(p["sq"]) for p in presets.values()]
+    out = []
+    for sx, sy in grids:
+        for g in ((int(sx), int(sy)), (int(sy), int(sx))):
+            if g not in out:
+                out.append(g)
+    return out
+
+
 def _run_board_probe(worker, left_video, t_start, squares_x, squares_y,
                      square_length_mm, marker_length_mm, aruco_dict_id,
                      board_chk, detector_chk, aruco_detector_chk):
-    """Auto-test config board sur 1ère frame (partagé moteur v2)."""
+    """Auto-test config board sur 1ère frame (partagé moteur v2).
+
+    Si la grille saisie ne voit pas la mire mais que l'inversée (X↔Y) la
+    voit, elle est adoptée pour ce passage (worker.squares_x/y) : l'appelant
+    reconstruit alors son board.
+    """
     worker.log.emit("  Auto-détection de la config du board sur 1ère frame…")
     cap_probe = cv.VideoCapture(left_video)
     total_probe = int(cap_probe.get(cv.CAP_PROP_FRAME_COUNT))
@@ -3610,6 +4159,15 @@ def _run_board_probe(worker, left_video, t_start, squares_x, squares_y,
     # Config déjà correcte → skip la grille 3–13 × 3–9 (~80 detectBoard, très lent)
     cc_cur, ci_cur, _ = _detect_charuco(gray_p, board_chk, detector_chk)
     n_cur = len(ci_cur) if ci_cur is not None else 0
+    if n_cur < MIN_CALIB_CORNERS and _adopt_charuco_orientation(
+            worker, [gray_p], "Sonde"):
+        # Mire tenue dans l'autre sens : même test avec la grille inversée.
+        squares_x, squares_y = worker.squares_x, worker.squares_y
+        board_chk, detector_chk, _ = _make_charuco(
+            squares_x, squares_y, square_length_mm, marker_length_mm,
+            aruco_dict_id)
+        cc_cur, ci_cur, _ = _detect_charuco(gray_p, board_chk, detector_chk)
+        n_cur = len(ci_cur) if ci_cur is not None else 0
     if n_cur >= MIN_CALIB_CORNERS:
         worker.log.emit(
             f"  Config actuelle {squares_x}×{squares_y} OK ({n_cur} coins) "
@@ -3619,10 +4177,7 @@ def _run_board_probe(worker, left_video, t_start, squares_x, squares_y,
             cv.aruco.drawDetectedMarkers(annotated_p, raw_c, raw_ids)
         if cc_cur is not None and ci_cur is not None:
             cv.aruco.drawDetectedCornersCharuco(annotated_p, cc_cur, ci_cur)
-        cv.putText(annotated_p, f"Frame {t_start} - {n_cur} coins ChArUco",
-                   (10, 30), cv.FONT_HERSHEY_SIMPLEX, 0.8,
-                   (0, 200, 255), 2, cv.LINE_AA)
-        worker.frame_preview.emit((annotated_p, f"Probe frame {t_start}"))
+        worker.frame_preview.emit((annotated_p, "Caméra gauche", PREVIEW_LEFT))
         worker.progress.emit(10)
         return True
 
@@ -3632,19 +4187,22 @@ def _run_board_probe(worker, left_video, t_start, squares_x, squares_y,
             f"  → ID max = {max_id}  →  board probable : "
             f"{max_id + 1} marqueurs total")
     results = []
-    for sx in range(3, 14):
-        for sy in range(3, 10):
-            if sx * sy > 100:
-                continue
-            try:
-                b_t, det_t, _ = _make_charuco(
-                    sx, sy, square_length_mm, marker_length_mm, aruco_dict_id)
-                cc, ci, _ = _detect_charuco(gray_p, b_t, det_t)
-                n = len(ci) if ci is not None else 0
-                if n > 0:
-                    results.append((n, sx, sy))
-            except Exception:
-                pass
+    # Balayage 3–13 × 3–9, plus la grille saisie, les mires du projet
+    # (20×7 dépasse la plage) et leurs inverses.
+    grids = [(sx, sy) for sx in range(3, 14) for sy in range(3, 10)
+             if sx * sy <= 100]
+    grids += [g for g in _charuco_known_grids(squares_x, squares_y)
+              if g not in grids]
+    for sx, sy in grids:
+        try:
+            b_t, det_t, _ = _make_charuco(
+                sx, sy, square_length_mm, marker_length_mm, aruco_dict_id)
+            cc, ci, _ = _detect_charuco(gray_p, b_t, det_t)
+            n = len(ci) if ci is not None else 0
+            if n > 0:
+                results.append((n, sx, sy))
+        except Exception:
+            pass
     if results:
         results.sort(reverse=True)
         n_total_markers = max(len(ids_list), max(ids_list) + 1 if ids_list else 0)
@@ -3667,14 +4225,13 @@ def _run_board_probe(worker, left_video, t_start, squares_x, squares_y,
         if chosen[1] != squares_x or chosen[2] != squares_y:
             worker.suggest_config.emit(chosen[1], chosen[2])
     else:
-        worker.log.emit("  ✗ Aucune config 3–13 × 3–9 ne donne de coins.")
+        worker.log.emit(
+            "  ✗ Aucune config (3–13 × 3–9, mires du projet, inverses) "
+            "ne donne de coins.")
     annotated_p = frame_p.copy()
     if raw_ids is not None:
         cv.aruco.drawDetectedMarkers(annotated_p, raw_c, raw_ids)
-    cv.putText(annotated_p, f"Frame {t_start} - {n_raw} marqueurs ArUco",
-               (10, 30), cv.FONT_HERSHEY_SIMPLEX, 0.8,
-               (0, 200, 255), 2, cv.LINE_AA)
-    worker.frame_preview.emit((annotated_p, f"Probe frame {t_start}"))
+    worker.frame_preview.emit((annotated_p, "Caméra gauche", PREVIEW_LEFT))
     worker.progress.emit(10)
     return True
 
@@ -3783,8 +4340,10 @@ def _calib_finish_pipeline(
         worker.log.emit(f"[ERREUR OpenCV stéréo] {_e}")
         worker.error.emit(str(_e))
         return
+    nominal_mm = float(getattr(worker, 'nominal_baseline_mm', 0.0) or 0.0)
     rt_text, baseline_mm, _ = _stereo_extrinsics_summary(
-        R, T, rmse_stereo=rmse3, rmse_left=rmse1, rmse_right=rmse2)
+        R, T, rmse_stereo=rmse3, rmse_left=rmse1, rmse_right=rmse2,
+        nominal_mm=nominal_mm or None)
     worker.log.emit("  ── Extrinsèque stéréo (R / T) ──")
     for line in rt_text.splitlines():
         worker.log.emit(f"  {line}")
@@ -3838,6 +4397,9 @@ def _calib_finish_pipeline(
         **(meta_extra or {}),
         **calib_stats,
     }
+    if nominal_mm > 0:
+        # Écartement réglé au moment du calcul, gravé avec cette calibration.
+        meta['nominal_baseline_mm'] = nominal_mm
     meta_path = calib_param('calib_meta.json', prof)
     with open(meta_path, 'w', encoding='utf-8') as mf:
         json.dump(meta, mf, indent=2)
@@ -3848,22 +4410,8 @@ def _calib_finish_pipeline(
     worker.log.emit("")
     worker.log.emit("── Step 6: Saving verify images ───────────────────")
 
-    def _save_verify_png(item, out_path, label):
-        item['label'] = label
-        frame = cv.imread(item['path'], 1)
-        if frame is None:
-            return
-        ann = cv.aruco.drawDetectedCornersCharuco(
-            frame, item['corners'], item['ids'])
-        cv.imwrite(out_path, ann)
-        item['verify_png'] = out_path
-
-    for i, item in enumerate(info_l):
-        _save_verify_png(item, os.path.join(verify_dir, f"left_{i:04d}.png"),
-                         f"Left {i+1:03d}")
-    for i, item in enumerate(info_r):
-        _save_verify_png(item, os.path.join(verify_dir, f"right_{i:04d}.png"),
-                         f"Right {i+1:03d}")
+    n_verify = _write_verify_images(verify_dir, paired_stereo)
+    worker.log.emit(f"  {n_verify} images de contrôle (paires retenues, JPEG réduit)")
     np.save(os.path.join(verify_dir, 'corners_left.npy'),
             np.array([it['corners'] for it in info_l], dtype=object))
     np.save(os.path.join(verify_dir, 'corners_right.npy'),
@@ -3920,6 +4468,11 @@ class CalibrationWorkerFast(QObject):
     scan_stride_idle:    int = 5
     dense_window:        int = 25
     dense_stride:        int = 1
+    # Écartement des caméras réglé pour ce calcul (mm), gravé avec le résultat.
+    nominal_baseline_mm: float = 0.0
+    # Position de l'analyse (image gauche, dernière image gauche) : objet à
+    # `emit`, posé par l'appelant ; absent, rien n'est émis.
+    scan_position = None
     _cancelled:       bool  = False
 
     def cancel(self):
@@ -3969,6 +4522,14 @@ class CalibrationWorkerFast(QObject):
             self.log.emit("")
             self.log.emit("── Step 2: Scan v2 (stride couplé + cache mono) ──")
 
+            # Sens de la mire : grille saisie puis inversée (X↔Y) sur des
+            # images de test des deux caméras, avant de lancer le scan.
+            _adopt_charuco_orientation(
+                self,
+                _charuco_orientation_frames(
+                    self.left_video, self.right_video,
+                    t_start, t_end, sync_delta),
+                "Images de test G/D")
             board_chk, detector_chk, aruco_detector_chk = _make_charuco(
                 self.squares_x, self.squares_y,
                 self.square_length_mm, self.marker_length_mm, self.aruco_dict_id)
@@ -3978,6 +4539,7 @@ class CalibrationWorkerFast(QObject):
                 for f in os.listdir(d):
                     os.remove(os.path.join(d, f))
 
+            grid_before_probe = (self.squares_x, self.squares_y)
             if not _run_board_probe(
                     self, self.left_video, t_start,
                     self.squares_x, self.squares_y,
@@ -3985,6 +4547,11 @@ class CalibrationWorkerFast(QObject):
                     self.aruco_dict_id, board_chk, detector_chk,
                     aruco_detector_chk):
                 return
+            if (self.squares_x, self.squares_y) != grid_before_probe:
+                board_chk, detector_chk, aruco_detector_chk = _make_charuco(
+                    self.squares_x, self.squares_y,
+                    self.square_length_mm, self.marker_length_mm,
+                    self.aruco_dict_id)
 
             left_cache, right_cache, coupled_pairs = [], [], []
             self.log.emit(
@@ -4000,7 +4567,9 @@ class CalibrationWorkerFast(QObject):
                 progress_fn=self.progress.emit,
                 frame_preview_fn=self.frame_preview.emit,
                 prog_start=10, prog_end=55,
-                scan_counts_fn=self.scan_counts.emit)
+                scan_counts_fn=self.scan_counts.emit,
+                scan_position_fn=(self.scan_position.emit
+                                  if self.scan_position is not None else None))
             self.log.emit(
                 f"  → {len(left_paths)} détections gauche / "
                 f"{len(right_paths)} détections droite")
@@ -4089,21 +4658,6 @@ class CalibrationWorkerFast(QObject):
                 **scan_stats,
             }
             self.progress.emit(55)
-
-            for _preview_path in left_paths[:1] or right_paths[:1]:
-                try:
-                    _prev_img = cv.imread(_preview_path)
-                    if _prev_img is not None:
-                        _pg = cv.cvtColor(_prev_img, cv.COLOR_BGR2GRAY)
-                        _pc, _pi, _ = _detect_charuco_fast(
-                            _pg, board_chk, detector_chk)
-                        _ann = _prev_img.copy()
-                        if _pc is not None and _pi is not None:
-                            cv.aruco.drawDetectedCornersCharuco(_ann, _pc, _pi)
-                        self.frame_preview.emit(
-                            (_ann, f"1ère frame v2 - {_preview_path}"))
-                except Exception:
-                    pass
 
             _calib_finish_pipeline(
                 self, prof,
@@ -4279,8 +4833,8 @@ class CalibrationWorker(QObject):
                     gray, board_chk, detector_chk)
                 if charuco_ids is None or len(charuco_ids) < MIN_CALIB_CORNERS:
                     return None
-                obj_pts, img_pts = board_chk.matchImagePoints(
-                    charuco_corners, charuco_ids)
+                obj_pts, img_pts = _match_charuco_points(
+                    board_chk, charuco_corners, charuco_ids)
                 if obj_pts is None or _n_calib_points(obj_pts) < MIN_CALIB_CORNERS:
                     return None
                 name = os.path.join(folder, f"frame_{fidx:06d}.jpg")
@@ -4540,8 +5094,7 @@ class CalibrationWorker(QObject):
                            f"Frame {t_start} - {n_raw} marqueurs ArUco",
                            (10, 30), cv.FONT_HERSHEY_SIMPLEX, 0.8,
                            (0, 200, 255), 2, cv.LINE_AA)
-                self.frame_preview.emit((annotated_p,
-                                         f"Probe frame {t_start}"))
+                self.frame_preview.emit((annotated_p, "Caméra gauche"))
             self.progress.emit(10)
 
             left_cache, right_cache, coupled_pairs = [], [], []

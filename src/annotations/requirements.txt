@@ -1,10 +1,5 @@
 # Dépendances supplémentaires pour les scripts d’entraînement.
 -r ../../requirements.txt
-sqlalchemy>=2.0.0
-opencv-python>=4.8.0
-pyyaml>=6.0
-tqdm>=4.66.0
-numpy>=1.24.0
-roboflow>=1.1.0
-albumentations==2.0.8
-timm==1.0.15
+# Suivi d'un poisson (ByteTrack) : déjà dans la liste commune, rappelé pour
+# une installation de ce dossier seul.
+lap>=0.5.12

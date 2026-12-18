@@ -10,7 +10,7 @@ Rectangle {
 
     property int currentIndex: 0
     property var labels: [
-        qsTr("Session"),
+        qsTr("Export"),
         qsTr("Fishial")
     ]
 

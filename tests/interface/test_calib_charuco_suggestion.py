@@ -42,8 +42,10 @@ class CalibCharucoSuggestionTest(unittest.TestCase):
     def test_une_grille_differente_est_publiee(self):
         self.calib._on_suggest_config(5, 7)
         self.assertTrue(self.calib.charucoSuggestionAvailable)
-        self.assertEqual(self.calib.charucoSuggestionLabel, "5×7")
-        self.assertIn("Mire detectee 5x7", self.calib.logs.fullText)
+        # Lot T : écrit comme la mire des réglages (« 7 × 5 cases »), grand
+        # côté d'abord, quel que soit le sens vu par l'analyse.
+        self.assertEqual(self.calib.charucoSuggestionLabel, "7 × 5")
+        self.assertIn("Mire détectée 5x7", self.calib.logs.fullText)
 
     def test_une_grille_identique_n_est_pas_publiee(self):
         self.calib._on_suggest_config(8, 11)

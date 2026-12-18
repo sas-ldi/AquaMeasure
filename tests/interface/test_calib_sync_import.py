@@ -80,7 +80,7 @@ class CalibSyncImportTest(unittest.TestCase):
         c = CalibrationController(self.settings)
         c.loadVideosFromSync()
         self.assertEqual(c.leftVideo, "")
-        self.assertIn("Aucune paire synchronisee", c.logs.fullText)
+        self.assertIn("Aucune paire synchronisée", c.logs.fullText)
 
     def test_fichier_manquant_est_signale(self):
         (self.cam / "videos.txt").write_text(
@@ -102,19 +102,19 @@ class CalibSyncImportTest(unittest.TestCase):
         self.assertEqual(Path(c.rightVideo), self.right)
         self.assertTrue(c.bothVideosSelected)
         self.assertTrue(c.videosFromSync)
-        self.assertEqual(c.syncOffsetLabel, "+12 fr")
-        self.assertEqual(c.syncFramesLabel, "40 fr")
+        self.assertEqual(c.syncOffsetLabel, "+12 images")
+        self.assertEqual(c.syncFramesLabel, "40 images")
 
     def test_decalage_negatif_et_nul(self):
         self._write_sync(85, 73)
         c = CalibrationController(self.settings)
         c.loadVideosFromSync()
-        self.assertEqual(c.syncOffsetLabel, "-12 fr")
+        self.assertEqual(c.syncOffsetLabel, "-12 images")
 
         self._write_sync(50, 50)
         c2 = CalibrationController(self.settings)
         c2.loadVideosFromSync()
-        self.assertEqual(c2.syncOffsetLabel, "0 fr")
+        self.assertEqual(c2.syncOffsetLabel, "0 image")
 
     def test_le_signal_est_emis_a_l_import(self):
         self._write_sync(10, 14)

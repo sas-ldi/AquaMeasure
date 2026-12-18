@@ -2037,12 +2037,13 @@ class DataController(QObject):
                        reference: bool = True) -> tuple[str, str, str] | None:
         """Rangs affichés (famille, genre, espèce) d'une proposition de l'IA.
 
-        `reference` : la proposition passe la règle de la liste de référence
-        (`madagascar_proposal`) : gardée, remontée au genre ou à la famille,
-        ou écartée (None). La bibliothèque du poste (`reference=False`) n'y
-        passe pas : elle ne connaît que les noms choisis par une personne.
+        `reference` : la proposition passe par `ai_proposal` : telle quelle,
+        ou, si le réglage « Limiter les propositions de l'IA aux espèces de
+        Madagascar » est coché, gardée, remontée au genre ou à la famille, ou
+        écartée (None). La bibliothèque du poste (`reference=False`) n'y passe
+        pas : elle ne connaît que les noms choisis par une personne.
         """
-        from src.annodb.seed_madagascar import madagascar_proposal
+        from src.annodb.seed_madagascar import ai_proposal
 
         species = (species or "").strip()
         taxon_id = taxon_id or (self._indexed_taxon_id(species, "species") or "")
@@ -2052,12 +2053,13 @@ class DataController(QObject):
                 import fish_annotate as fa
 
                 hier = fa.resolve_hierarchy(taxon_id)
-                coarse = hier.get("genus") or hier.get("family")
+                # Taxon au rang du genre (« Acanthurus sp. ») : le nom reste ;
+                # la liste de référence, si elle est active, le remonte.
                 raw = (hier.get("family", "") or "", hier.get("genus", "") or "",
-                       hier.get("species", "") or ("" if coarse else species))
+                       hier.get("species", "") or species)
             except Exception as exc:
                 self._logs.append(f"[!] Fishial (hiérarchie) : {exc}")
-        kept = madagascar_proposal(*raw) if reference else raw
+        kept = ai_proposal(*raw) if reference else raw
         if kept is None:
             return None
         return (
@@ -2086,8 +2088,9 @@ class DataController(QObject):
         gallery = bool(payload.get("gallery"))
         source = "library" if gallery else "fishial"
         # Toutes les propositions (la première, puis les suivantes) passent la
-        # même règle : liste de référence, remontée au genre ou à la famille,
-        # une seule fois chacune. Rien ne reste : « Fishial hésite », sans nom.
+        # même règle (`ai_proposal` : telles quelles, ou liste de référence si
+        # le réglage est coché), une seule fois chacune. Rien ne reste :
+        # « Fishial hésite », sans nom.
         raw = [(str(payload.get("species_name") or "").strip(),
                 str(payload.get("taxon_node_id") or ""), float(payload.get("confidence") or 0.0))]
         raw += [(str(item.get("species_name") or "").strip(), str(item.get("taxon_node_id") or ""),
@@ -2206,7 +2209,7 @@ class DataController(QObject):
     @Property(bool, notify=draftChanged)
     def draftFishialUnsure(self):
         """La proposition est sous son seuil : elle n'a rien prérempli.
-        Une réponse dont rien n'a passé la liste de référence hésite aussi."""
+        Une réponse dont rien n'a été gardé (liste de référence) hésite aussi."""
         if not self._draft_fishial.get("species"):
             return bool(self._draft_fishial.get("source"))
         source = str(self._draft_fishial.get("source") or "")
@@ -2416,7 +2419,7 @@ class DataController(QObject):
                 origin = "espèce proposée, hors référentiel local"
             elif not taxon_id:
                 return "", "", "", ""
-            # Proposition de l'IA : la règle de la liste de référence, la même
+            # Proposition de l'IA : la règle `ai_proposal`, la même
             # que pour la réponse de Fishial à la sélection. Une identité posée
             # par une personne n'y passe pas.
             ranks = self._hierarchy_for(species, taxon_id or "", reference=source != PROPOSAL_PERSON)

@@ -6,6 +6,8 @@ from PySide6.QtCore import Property, QObject, QTimer, Signal, Slot
 
 from src.controllers import notices
 from src.util import paths
+from src.util import storage_config as _fish_vision_path  # noqa: F401  (rend src.annodb importable)
+from src.annodb import seed_madagascar  # noqa: E402
 from src.util.wording import decimal
 
 # Préréglages calibration - seule source de vérité pour le comportement OpenCV / scan.
@@ -95,6 +97,7 @@ class SettingsController(QObject):
     charucoSettingsChanged = Signal()
     calibSettingsChanged = Signal()
     transportJumpChanged = Signal()
+    proposalsLimitedChanged = Signal()
     # R-ENREG : le seul signal « c'est enregistré », émis après écriture, une
     # fois par rafale de changements. `Main.qml` le porte à `App.notify`.
     saved = Signal(str)
@@ -120,6 +123,10 @@ class SettingsController(QObject):
         self._window: dict = {}
         self._last_page = -1
         self._export_directory = ""
+        # Propositions de l'IA limitées à la liste de Madagascar : non par
+        # défaut, Fishial propose toutes ses espèces.
+        self._proposals_limited = False
+        seed_madagascar.set_proposals_limited(False)
         self._written: dict[str, str] = {}
         self._saved_timer = QTimer(self)
         self._saved_timer.setSingleShot(True)
@@ -248,6 +255,8 @@ class SettingsController(QObject):
             data["last_page"] = self._last_page
         if self._export_directory:
             data["export_directory"] = self._export_directory
+        if self._proposals_limited:
+            data["proposals_limited_to_reference"] = True
         self._write_settings(_UI_SETTINGS_FILE, data, announce=announce)
 
     def _load_ui_settings(self) -> None:
@@ -287,7 +296,10 @@ class SettingsController(QObject):
         folder = data.get("export_directory")
         if isinstance(folder, str):
             self._export_directory = folder.strip()
+        self._proposals_limited = data.get("proposals_limited_to_reference") is True
+        seed_madagascar.set_proposals_limited(self._proposals_limited)
         self.transportJumpChanged.emit()
+        self.proposalsLimitedChanged.emit()
 
     # -- fenêtre, page et dossier d'export retenus --------------------------
 
@@ -488,6 +500,22 @@ class SettingsController(QObject):
             text = f"{seconds:g}"
             return f"{text} s"
         return f"{self._transport_jump_frames} img"
+
+    @Property(bool, notify=proposalsLimitedChanged)
+    def proposalsLimited(self):
+        """« Limiter les propositions de l'IA aux espèces de Madagascar »."""
+        return self._proposals_limited
+
+    @Slot(bool)
+    def setProposalsLimited(self, on: bool) -> None:
+        """Vaut pour les propositions suivantes ; enregistré, « Enregistré »."""
+        on = bool(on)
+        if on == self._proposals_limited:
+            return
+        self._proposals_limited = on
+        seed_madagascar.set_proposals_limited(on)
+        self.proposalsLimitedChanged.emit()
+        self._save_ui_settings()
 
     @Property(bool, notify=proModeChanged)
     def proMode(self):

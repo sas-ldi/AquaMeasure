@@ -11,7 +11,7 @@
 
 $ErrorActionPreference = "Stop"
 if (-not $ReleaseName) {
-    $ReleaseName = "AquaMeasure-Windows-x64-20260924"
+    $ReleaseName = "AquaMeasure-Windows-x64-20261218"
     if ($Edition -eq "legere") { $ReleaseName += "-Legere" }
 }
 $repo = Split-Path -Parent $PSScriptRoot

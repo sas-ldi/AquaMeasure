@@ -388,6 +388,7 @@ L'onglet **Fishial** réunit vos poissons validés pour améliorer la propositio
 - **Emplacement des données** : le dossier où l'application range la base, les calibrations, les exports et les vignettes. **Modifier…** le déplace et propose de copier les données. L'ancien dossier n'est jamais effacé.
 - **Les vidéos ne sont pas dans la sauvegarde.** Gardez-les sur leur disque, avec une copie ailleurs.
 - **Identité** : le nom de l'annotateur est enregistré avec chaque poisson et chaque événement.
+- **Propositions de l'IA** : par défaut, Fishial propose toutes ses espèces. Cochez **Limiter les propositions de l'IA aux espèces de Madagascar** pour qu'une espèce hors de la liste remonte à son genre ou à sa famille, ou ne soit pas proposée. La recherche manuelle garde toutes les espèces.
 
 ## Si quelque chose bloque
 

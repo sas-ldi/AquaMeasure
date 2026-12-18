@@ -157,6 +157,34 @@ def madagascar_proposal(family: str, genus: str, species: str) -> tuple[str, str
     return None
 
 
+# Réglage « Limiter les propositions de l'IA aux espèces de Madagascar »
+# (Préférences), désactivé par défaut : Fishial propose alors toutes ses
+# espèces, telles quelles. Posé par les réglages de l'application, lu par
+# `ai_proposal` seule.
+_PROPOSALS_LIMITED = False
+
+
+def set_proposals_limited(on: bool) -> None:
+    global _PROPOSALS_LIMITED
+    _PROPOSALS_LIMITED = bool(on)
+
+
+def proposals_limited() -> bool:
+    return _PROPOSALS_LIMITED
+
+
+def ai_proposal(family: str, genus: str, species: str) -> tuple[str, str, str] | None:
+    """Rangs gardés d'une proposition de l'IA, le seul passage de toutes.
+
+    Réglage désactivé : la proposition telle quelle. Activé : la règle de la
+    liste de référence (`madagascar_proposal`). S'applique aux propositions
+    suivantes dès que le réglage change.
+    """
+    if _PROPOSALS_LIMITED:
+        return madagascar_proposal(family, genus, species)
+    return _clean(family), _clean(genus), _clean(species)
+
+
 def _new_id(prefix: str, scientific_name: str, used_ids: set[str]) -> str:
     base = f"taxon-{prefix}-madagascar-{_slug(scientific_name)}"
     candidate = base
@@ -291,8 +319,11 @@ def sync_madagascar_taxonomy(
 
 __all__ = [
     "REFERENCE_PATH",
+    "ai_proposal",
     "load_madagascar_taxonomy",
     "madagascar_proposal",
     "madagascar_reference_names",
+    "proposals_limited",
+    "set_proposals_limited",
     "sync_madagascar_taxonomy",
 ]

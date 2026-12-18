@@ -3,7 +3,7 @@
 #define MyAppPublisher "AquaMeasure"
 #define MyAppExeName "AquaMeasure.exe"
 #ifndef MyAppSource
-  #define MyAppSource "..\release\AquaMeasure-Windows-x64-20260924"
+  #define MyAppSource "..\release\AquaMeasure-Windows-x64-20261218"
 #endif
 
 [Setup]
@@ -16,7 +16,7 @@ DefaultDirName={localappdata}\Programs\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 OutputDir=..\release
-OutputBaseFilename=AquaMeasure-Setup-20260924
+OutputBaseFilename=AquaMeasure-Setup-20261218
 SetupIconFile=..\src\interface\resources\aquameasure.ico
 Compression=lzma2/ultra64
 SolidCompression=yes

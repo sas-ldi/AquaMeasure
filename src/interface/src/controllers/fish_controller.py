@@ -21,7 +21,7 @@ from src.util.log_model import LogModel
 from src.util.wording import decimal
 from src.annodb.event_types import icon_from  # noqa: E402
 from src.annodb.measurement_doubt import auto_length_refusal  # noqa: E402
-from src.annodb.seed_madagascar import madagascar_proposal  # noqa: E402
+from src.annodb.seed_madagascar import ai_proposal  # noqa: E402
 
 
 # ── Suivi d'un poisson (lot U) ────────────────────────────────────────────────
@@ -80,11 +80,11 @@ TRAIL_MAX_POINTS = 400
 
 
 def _reference_species_name(name: str) -> str:
-    """Nom d'espèce proposé par l'IA, passé par la liste de référence : le
-    même nom, son genre ou sa famille, ou vide s'il est écarté. Même règle
-    que la fiche (`madagascar_proposal`)."""
+    """Nom d'espèce proposé par l'IA, passé par la même règle que la fiche
+    (`ai_proposal`) : tel quel, ou, liste de référence active, le même nom,
+    son genre ou sa famille, ou vide s'il est écarté."""
     name = str(name or "").strip()
-    kept = madagascar_proposal("", "", name) if name else None
+    kept = ai_proposal("", "", name) if name else None
     return (kept[2] or kept[1] or kept[0]) if kept else ""
 
 

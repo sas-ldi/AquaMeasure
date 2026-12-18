@@ -1,6 +1,6 @@
 ﻿param(
     [string]$PortableDir = "",
-    [string]$OutputName = "AquaMeasure-Setup-20260924"
+    [string]$OutputName = "AquaMeasure-Setup-20261218"
 )
 
 $ErrorActionPreference = "Stop"
@@ -10,7 +10,7 @@ $issPath = Join-Path $repoRoot "packaging\AquaMeasure-installer.iss"
 $releaseDir = Join-Path $repoRoot "release"
 
 if ([string]::IsNullOrWhiteSpace($PortableDir)) {
-    $PortableDir = Join-Path $releaseDir "AquaMeasure-Windows-x64-20260924"
+    $PortableDir = Join-Path $releaseDir "AquaMeasure-Windows-x64-20261218"
 }
 $PortableDir = (Resolve-Path -LiteralPath $PortableDir).Path
 

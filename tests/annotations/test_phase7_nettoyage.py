@@ -62,20 +62,20 @@ def _mirror(case: unittest.TestCase) -> Path:
 # qui a été retiré : c'est leur rôle, elles sont exclues.
 _CODE_SUFFIXES = {".py", ".qml", ".bat", ".spec", ".qrc"}
 # `tests` est exclu : ce fichier-ci cite forcément tout ce qu'il traque.
-#   `.claude` porte les copies de travail des agents (worktrees) : ce sont
-#   d'autres états du dépôt, pas celui qu'on teste. `release`, `build` et
+#   Les dossiers de travail locaux ne sont pas parcourus : ce sont d'autres
+#   états du dépôt, pas celui qu'on teste. `release`, `build` et
 #   `dist` sont des sorties, pas du code source. (`data` n'est pas exclu par
 #   son nom : `qml/pages/data/` est du code.)
 _EXCLUDED_DIRS = {
     ".git", "__pycache__", ".venv", "docs", ".cursor", "node_modules", "tests",
-    ".claude", "release", "build", "dist",
+    "release", "build", "dist",
 }
 
 
 def _code_files() -> list[Path]:
     """Les fichiers de code du dépôt, en élaguant les dossiers exclus pendant
     le parcours (un `rglob` les parcourait en entier : plus de 900 s quand le
-    venv et les worktrees d'agents sont présents)."""
+    venv et les dossiers de travail locaux sont présents)."""
     out: list[Path] = []
     for root, dirs, files in os.walk(REPO_ROOT):
         dirs[:] = [d for d in dirs if d not in _EXCLUDED_DIRS]

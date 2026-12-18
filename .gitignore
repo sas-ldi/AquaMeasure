@@ -11,7 +11,6 @@ __pycache__/
 .idea/
 .codex/
 .cursor/
-.claude/
 
 # Sorties de compilation et de livraison
 build/

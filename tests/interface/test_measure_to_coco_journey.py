@@ -376,9 +376,7 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
         self.assertIs(seen[0][0], frame)
         self.assertEqual((seen[0][1]["x1"], seen[0][1]["y2"]), (10.0, 70.0))
         self.assertEqual(data.draftFishialState, "done")
-        # « Acanthurus sp. » n'est pas un taxon de la liste de référence : la
-        # proposition remonte à son genre (règle du 18/12/2026).
-        self.assertEqual((data.editGenus, data.editSpecies), ("Acanthurus", ""))
+        self.assertEqual(data.editSpecies, "Acanthurus sp.")
         self.assertEqual(fa.list_observations(media_path=str(self.media)), [])
 
     def test_validated_identity_survives_tracking_replay_correction_and_detach(self):
@@ -395,8 +393,7 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
         self.assertEqual(live["identificationSource"], "validated")
         self.assertEqual(live["speciesConf"], 0)
         other = fish._boxes_for_qml([{**auto_box, "track_id": 99}])[0]
-        # Espèce hors de la liste de référence : l'étiquette dit son genre.
-        self.assertEqual(other["speciesName"], "Cyprinus")
+        self.assertEqual(other["speciesName"], "Cyprinus rubrofuscus")
         self.assertEqual(data.attachObservationToTrack(ann_id, track_id), fa.LINK_LINKED)
         fish._graze_seed_ann_id = ""
         # Un controleur neuf prouve que le nom vient de la base, pas du focus.
@@ -409,8 +406,7 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
         data.saveSelectedRow("Scaridae", "Scarus", "Scarus ghobban")
         self.assertEqual(replay._boxes_for_qml([auto_box])[0]["speciesName"], "Scarus ghobban")
         data.detachSelectedObservationFromTrack()
-        # Retour au nom de l'IA, passé par la liste de référence : son genre.
-        self.assertEqual(replay._boxes_for_qml([auto_box])[0]["speciesName"], "Cyprinus")
+        self.assertEqual(replay._boxes_for_qml([auto_box])[0]["speciesName"], "Cyprinus rubrofuscus")
 
     def test_single_save_action_creates_then_corrects_the_same_fish(self):
         import fish_annotate as fa
@@ -517,8 +513,7 @@ class MeasureToCocoJourneyTest(unittest.TestCase):
         self.assertTrue(data.draftActive)
         self.assertEqual(data.editFamily, "Acanthuridae")
         self.assertEqual(data.editGenus, "Acanthurus")
-        # Hors de la liste de référence : remonté au genre (règle du 18/12/2026).
-        self.assertEqual(data.editSpecies, "")
+        self.assertEqual(data.editSpecies, "Acanthurus sp.")
         self.assertEqual(data.selectedAnnId, "")
         self.assertFalse(data.registryRowDirty)
         self.assertEqual(fa.list_observations(media_path=str(self.media)), [])

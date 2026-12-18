@@ -925,6 +925,49 @@ Item {
             }
 
             // ══════════════════════════════════════════════════════
+            //  Propositions de l'IA (18/12/2026) : désactivé par défaut,
+            //  Fishial propose toutes ses espèces.
+            // ══════════════════════════════════════════════════════
+            AppCard {
+                Layout.maximumWidth: root.readWidth
+                Layout.fillWidth: true
+                title: qsTr("Propositions de l'IA")
+                iconName: "fish"
+                info: qsTr("Désactivé, Fishial propose toutes ses espèces. Activé, une espèce hors de la liste de Madagascar remonte à son genre ou à sa famille, ou n'est pas proposée. La recherche manuelle garde toutes les espèces. Le changement vaut pour les propositions suivantes.")
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: Theme.s2
+
+                    Switch {
+                        id: proposalsLimitedSwitch
+                        objectName: "proposalsLimitedSwitch"
+                        checked: Settings.proposalsLimited
+                        onToggled: Settings.setProposalsLimited(checked)
+                        palette {
+                            dark: Theme.ok
+                            midlight: Theme.border2
+                            window: Theme.text
+                            light: Theme.textMuted
+                            mid: Theme.border2
+                        }
+                    }
+                    AppLabel {
+                        Layout.fillWidth: true
+                        text: qsTr("Limiter les propositions de l'IA aux espèces de Madagascar")
+                        color: Theme.text
+                        font.pixelSize: Theme.fzSm
+                        wrapMode: Text.WordWrap
+                        MouseArea {
+                            anchors.fill: parent
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: Settings.setProposalsLimited(!Settings.proposalsLimited)
+                        }
+                    }
+                }
+            }
+
+            // ══════════════════════════════════════════════════════
             //  5 · Identité
             // ══════════════════════════════════════════════════════
             AppCard {

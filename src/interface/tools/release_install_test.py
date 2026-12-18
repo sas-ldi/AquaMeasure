@@ -61,6 +61,7 @@ def run(output: Path, app_dir: Path) -> int:
             from PySide6.QtWidgets import QApplication
             import main
             from src.controllers.app_controller import AppController
+            from src.controllers.data_controller import TAXONOMY_SAVE_WAIT_S
             from src.annodb.connection import get_engine
 
             QStandardPaths.setTestModeEnabled(True)
@@ -72,6 +73,10 @@ def run(output: Path, app_dir: Path) -> int:
             report["icon_sizes"] = [[s.width(), s.height()] for s in app.windowIcon().availableSizes()]
             controller = AppController()
             controller.currentPage = 4  # ouverture normale de la page Mesure
+            # Le référentiel se lit hors du fil de l'interface depuis le
+            # 29/11/2026 : on attend sa fin avant de compter les espèces,
+            # comme un enregistrement le fait (`_ensure_taxonomy_now`).
+            assert controller.data().waitTaxonomy(TAXONOMY_SAVE_WAIT_S), "Référentiel non lu"
             if getattr(sys, "frozen", False):
                 report["database_next_to_executable"] = (app_dir.parent / "annotations/data/fish_annotations.db").exists()
                 assert not report["database_next_to_executable"], "Base créée dans le dossier de l'exécutable"

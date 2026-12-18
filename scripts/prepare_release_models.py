@@ -15,6 +15,7 @@ import hashlib
 import io
 import argparse
 import json
+import re
 from pathlib import Path
 import urllib.request
 import zipfile
@@ -49,6 +50,12 @@ def catalog_files(entries, edition: str) -> list[str]:
     return [entry["filename"] for entry in entries
             if entry.get("download_url") and not entry.get("options", {}).get("archive")
             and (edition == "complete" or entry["id"] in LIGHT_CATALOG_IDS)]
+
+
+def app_version() -> str:
+    """Version unique de l'application, lue dans APP_VERSION de main.py."""
+    text = (ROOT / "src/interface/main.py").read_text(encoding="utf-8")
+    return re.search(r'^APP_VERSION = "([^"]+)"', text, re.MULTILINE).group(1)
 
 
 def edition_of(manifest: dict) -> str:
@@ -107,7 +114,7 @@ def main():
             raise FileNotFoundError(path)
         files.append({"path": path.relative_to(ROOT / "src").as_posix(), "size": path.stat().st_size,
                       "sha256": sha256(path)})
-    manifest = {"edition": f"2026.09.24 {EDITIONS[edition]} CPU", "files": files,
+    manifest = {"edition": f"{app_version()} {EDITIONS[edition]} CPU", "files": files,
                 "yolov5_commit": YOLOV5_COMMIT,
                 "sam3": "Moteur Transformers inclus ; poids soumis à accès Hugging Face personnel."}
     (ROOT / "packaging/models-manifest.json").write_text(
